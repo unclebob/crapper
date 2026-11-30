@@ -571,6 +571,13 @@ def test_python_sources_name_a_top_level_module_without_its_suffix(tmp_path):
     assert python_sources(tmp_path, [module, tmp_path / "test_carddav.py"]) == "carddav"
 
 
+def test_python_executable_finds_a_windows_venv(tmp_path):
+    binary = tmp_path / ".venv" / "Scripts" / "python.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    assert _python_executable(tmp_path) == str(binary)
+
+
 def test_an_empty_language_directory_is_kept(tmp_path):
     kept = tmp_path / "target" / "coverage" / "go"
     kept.mkdir(parents=True)
