@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import unquote
 
+from crapper.discover import language_of
 from crapper.model import Function
 from crapper.runners import nearest_marker
 
@@ -828,10 +829,18 @@ def _read(path: Path) -> str | None:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _own_lcov_paths(root: Path) -> list[Path]:
+    return list(root.glob("target/coverage/**/lcov.info"))
+
+
+def _other_lcov_paths(root: Path) -> list[Path]:
+    """LCOV that a project's own coverage script wrote, which crapper does not clear."""
+
+    return list(root.glob("coverage/**/lcov.info"))
+
+
 def _lcov_paths(root: Path) -> list[Path]:
-    paths = list(root.glob("target/coverage/**/lcov.info"))
-    paths.extend(root.glob("coverage/**/lcov.info"))
-    return paths
+    return _own_lcov_paths(root) + _other_lcov_paths(root)
 
 
 def _merge_texts(paths: list[Path]) -> list[str]:
@@ -848,10 +857,19 @@ def _merge_texts(paths: list[Path]) -> list[str]:
     return texts
 
 
-def _merge_lcov(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
+def _merge_lcov(
+    root: Path, skip_languages: frozenset[str]
+) -> dict[str, dict[int, tuple[int, int]]]:
     merged: dict[str, dict[int, tuple[int, int]]] = {}
-    for text in _merge_texts(_lcov_paths(root)):
+    for text in _merge_texts(_own_lcov_paths(root)):
         merged.update(parse_lcov(text))
+    for text in _merge_texts(_other_lcov_paths(root)):
+        parsed = parse_lcov(text)
+        merged.update(
+            (source, lines)
+            for source, lines in parsed.items()
+            if language_of(source) not in skip_languages
+        )
     return merged
 
 
@@ -873,23 +891,29 @@ def _merge_go(root: Path) -> dict[str, list[tuple[int, int, int, int]]]:
     return merged
 
 
-def _merge_jacoco(root: Path) -> dict[str, list[JacocoMethod]]:
+def _jacoco_paths(root: Path) -> list[Path]:
     paths = [root / "target" / "site" / "jacoco" / "jacoco.xml"]
     paths.extend(root.glob("*/target/site/jacoco/jacoco.xml"))
     paths.extend(root.glob("*/*/target/site/jacoco/jacoco.xml"))
+    return paths
+
+
+def _merge_jacoco(root: Path) -> dict[str, list[JacocoMethod]]:
     merged: dict[str, list[JacocoMethod]] = {}
-    for text in _merge_texts(paths):
+    for text in _merge_texts(_jacoco_paths(root)):
         for key, methods in parse_jacoco_index(text).items():
             merged.setdefault(key, []).extend(methods)
     return merged
 
 
+def _form_paths(root: Path) -> list[Path]:
+    return sorted((root / "target" / "coverage").rglob("*.html"))
+
+
 def _merge_forms(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
     coverage_dir = root / "target" / "coverage"
     found: dict[str, dict[int, tuple[int, int]]] = {}
-    if not coverage_dir.is_dir():
-        return found
-    for html_path in coverage_dir.rglob("*.html"):
+    for html_path in _form_paths(root):
         text = _read(html_path)
         if not text or "forms covered" not in text:
             continue
@@ -910,21 +934,43 @@ def _merge_swift_text(merged: dict[str, SwiftFile], text: str) -> None:
         current.summaries.extend(record.summaries)
 
 
+def _swift_paths(root: Path) -> list[Path]:
+    return sorted((root / "target" / "coverage" / "swift").rglob("*.json"))
+
+
 def _merge_swift(root: Path) -> dict[str, SwiftFile]:
-    coverage = root / "target" / "coverage" / "swift"
-    if not coverage.is_dir():
-        return {}
     merged: dict[str, SwiftFile] = {}
-    for text in _merge_texts(sorted(coverage.rglob("*.json"))):
+    for text in _merge_texts(_swift_paths(root)):
         _merge_swift_text(merged, text)
     return merged
 
 
-def load_bundle(root: Path) -> CoverageBundle:
+def report_paths(root: Path) -> list[Path]:
+    """Every report file `load_bundle` would read, once each."""
+
+    candidates = (
+        _lcov_paths(root)
+        + _go_report_paths(root)
+        + _jacoco_paths(root)
+        + _form_paths(root)
+        + _swift_paths(root)
+    )
+    found = {path.resolve() for path in candidates if path.is_file()}
+    return sorted(found)
+
+
+def load_bundle(root: Path, skip_languages: frozenset[str] = frozenset()) -> CoverageBundle:
+    """Read the reports on disk.
+
+    `skip_languages` are languages whose coverage run just failed. Their
+    records in a project's own `coverage/` reports are left out: those
+    reports predate the failed run and would score it with stale data.
+    """
+
     go_profile = _merge_go(root)
     jacoco = _merge_jacoco(root)
     return CoverageBundle(
-        lcov=_merge_lcov(root),
+        lcov=_merge_lcov(root, skip_languages),
         go_profile=go_profile or None,
         jacoco=jacoco or None,
         form_html=_merge_forms(root),

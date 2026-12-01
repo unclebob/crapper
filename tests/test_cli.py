@@ -7,6 +7,8 @@ import pytest
 
 from crapper.cli import GitError, _changed_files, _positionals, _take, main, parse_args, run
 from crapper.discover import is_test_file, language_of
+from crapper import runners
+from crapper.runners import CoverageRun
 
 
 def test_language_detection():
@@ -202,7 +204,7 @@ def test_selects_directories_filters_and_changed_files(tmp_path, monkeypatch, ca
 def test_run_asks_for_coverage_when_it_is_enabled(tmp_path, monkeypatch):
     _write(tmp_path, "src/demo/core.clj", "(ns demo.core)\n\n(defn choose [x]\n  x)\n")
     called = []
-    monkeypatch.setattr("crapper.cli.run_coverage", lambda *args: called.append(args))
+    monkeypatch.setattr("crapper.cli.run_coverage", lambda *args: called.append(args) or CoverageRun())
     assert run(["--root", str(tmp_path), "--coverage-command", "true"]) == 0
     assert called
 
@@ -331,7 +333,8 @@ def test_a_failed_coverage_command_ignores_a_stale_report(tmp_path, monkeypatch)
     lcov = tmp_path / "target" / "coverage" / "lcov.info"
     lcov.parent.mkdir(parents=True)
     lcov.write_text("SF:src/demo/core.clj\nDA:3,1\nDA:4,1\nend_of_record\n", encoding="utf-8")
-    monkeypatch.setattr("crapper.cli.run_coverage", lambda *_args, **_kwargs: 3)
+    failed = CoverageRun(3, (("coverage command", tmp_path),))
+    monkeypatch.setattr("crapper.cli.run_coverage", lambda *_args, **_kwargs: failed)
     code = run(
         ["--root", str(tmp_path), "--coverage-command", "exit 3", "src/demo/core.clj"]
     )
@@ -340,7 +343,7 @@ def test_a_failed_coverage_command_ignores_a_stale_report(tmp_path, monkeypatch)
     assert ":coverage 0.0" in text
     assert ":crap 6.0" in text
 
-    monkeypatch.setattr("crapper.cli.run_coverage", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr("crapper.cli.run_coverage", lambda *_args, **_kwargs: CoverageRun())
     assert run(
         ["--root", str(tmp_path), "--coverage-command", "true", "src/demo/core.clj"]
     ) == 0
@@ -415,3 +418,54 @@ def test_main_exits_with_the_status(monkeypatch):
         assert exc.code == 4
     else:
         raise AssertionError("main did not exit")
+
+
+def _shadowed_python_project(root: Path, monkeypatch) -> None:
+    _write(root, "src/app.py", "def run():\n    return 1\n")
+    (root / "coverage").mkdir()
+    monkeypatch.setattr("crapper.cli.run_coverage", runners.run_coverage)
+
+
+def test_a_failed_coverage_run_is_named_after_the_report(tmp_path, monkeypatch, capsys):
+    _shadowed_python_project(tmp_path, monkeypatch)
+    assert run(["--root", str(tmp_path), "src/app.py"]) == 0
+    err = capsys.readouterr().err
+    assert "shadows the coverage package" in err
+    assert err.rstrip().endswith("Coverage FAILED for: python (.)")
+
+
+def test_strict_coverage_exits_3_when_a_coverage_run_failed(tmp_path, monkeypatch, capsys):
+    _shadowed_python_project(tmp_path, monkeypatch)
+    assert run(["--root", str(tmp_path), "--strict-coverage", "src/app.py"]) == 3
+    assert "Coverage FAILED for: python (.)" in capsys.readouterr().err
+
+
+def test_strict_coverage_counts_a_failed_coverage_command(tmp_path, monkeypatch, capsys):
+    _write(tmp_path, "src/app.py", "def run():\n    return 1\n")
+    monkeypatch.setattr("crapper.cli.run_coverage", runners.run_coverage)
+    args = ["--root", str(tmp_path), "--strict-coverage", "src/app.py"]
+    assert run([*args, "--coverage-command", "exit 4"]) == 3
+    assert "Coverage FAILED for: coverage command (.)" in capsys.readouterr().err
+    assert run([*args, "--coverage-command", "true"]) == 0
+
+
+def test_each_report_read_is_listed_and_an_old_one_is_stale(tmp_path, capsys):
+    _write(tmp_path, "src/app.py", "def run():\n    return 1\n")
+    _write(tmp_path, "coverage/python/lcov.info", "SF:src/app.py\nDA:2,1\nend_of_record\n")
+    _write(tmp_path, "target/coverage/python/lcov.info", "SF:src/app.py\nDA:2,1\nend_of_record\n")
+    old = (tmp_path / "src" / "app.py").stat().st_mtime - 3600
+    os.utime(tmp_path / "coverage" / "python" / "lcov.info", (old, old))
+    assert run(["--root", str(tmp_path), "--use-existing-coverage", "src/app.py"]) == 0
+    lines = capsys.readouterr().err.splitlines()
+    stale = [line for line in lines if line.startswith("coverage report: coverage/python/lcov.info")]
+    fresh = [line for line in lines if line.startswith("coverage report: target/coverage/python/lcov.info")]
+    assert len(stale) == 1 and stale[0].endswith("STALE: older than the newest source file")
+    assert len(fresh) == 1 and "STALE" not in fresh[0]
+
+
+def test_a_failed_run_is_not_scored_from_an_old_coverage_folder_report(tmp_path, monkeypatch):
+    _shadowed_python_project(tmp_path, monkeypatch)
+    _write(tmp_path, "coverage/python/lcov.info", "SF:src/app.py\nDA:1,1\nDA:2,1\nend_of_record\n")
+    assert run(["--root", str(tmp_path), "src/app.py"]) == 0
+    text = (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8")
+    assert ":coverage 0.0" in text
