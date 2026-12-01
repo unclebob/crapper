@@ -33,7 +33,8 @@ The first run creates `.venv` and installs the tool with [uv](https://docs.astra
 
 stderr names each coverage report read, with its time, and marks one older
 than the newest scored file `STALE`. A coverage run that fails is named again
-after the table, in `Coverage FAILED for: ...`.
+after the table, in `Coverage FAILED for: ...`. Its language's records in `coverage/**/lcov.info`,
+which crapper does not clear, are not read on that run.
 
 ## Snapshot
 

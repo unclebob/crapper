@@ -461,3 +461,11 @@ def test_each_report_read_is_listed_and_an_old_one_is_stale(tmp_path, capsys):
     fresh = [line for line in lines if line.startswith("coverage report: target/coverage/python/lcov.info")]
     assert len(stale) == 1 and stale[0].endswith("STALE: older than the newest source file")
     assert len(fresh) == 1 and "STALE" not in fresh[0]
+
+
+def test_a_failed_run_is_not_scored_from_an_old_coverage_folder_report(tmp_path, monkeypatch):
+    _shadowed_python_project(tmp_path, monkeypatch)
+    _write(tmp_path, "coverage/python/lcov.info", "SF:src/app.py\nDA:1,1\nDA:2,1\nend_of_record\n")
+    assert run(["--root", str(tmp_path), "src/app.py"]) == 0
+    text = (tmp_path / ".metrics" / "crap.edn").read_text(encoding="utf-8")
+    assert ":coverage 0.0" in text

@@ -322,7 +322,8 @@ def _coverage_bundle(
     coverage_run = run_coverage(root, files, options.coverage_command)
     if coverage_run.status != 0:
         return CoverageBundle(), coverage_run
-    return load_bundle(root), coverage_run
+    failed = frozenset(language for language, _place in coverage_run.failed)
+    return load_bundle(root, failed), coverage_run
 
 
 def _shown(path: Path, root: Path) -> str:

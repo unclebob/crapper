@@ -223,3 +223,24 @@ def test_go_coverage_falls_back_to_the_path_without_a_module_name(tmp_path):
     assert load_bundle(tmp_path).percent_for(scored) == 100.0
     (tmp_path / "go.mod").write_text("go 1.21\n", encoding="utf-8")
     assert load_bundle(tmp_path).percent_for(scored) == 100.0
+
+
+def test_a_failed_language_skips_only_its_own_records_in_coverage_folder(tmp_path):
+    other = tmp_path / "coverage" / "lcov.info"
+    other.parent.mkdir(parents=True)
+    other.write_text(
+        "SF:src/app.py\nDA:1,1\nend_of_record\nSF:src/view.ts\nDA:1,1\nend_of_record\n",
+        encoding="utf-8",
+    )
+    python = function(path="src/app.py", language="python", start_line=1, end_line=1)
+    typescript = function(path="src/view.ts", language="typescript", start_line=1, end_line=1)
+    assert load_bundle(tmp_path).percent_for(python) == 100.0
+
+    bundle = load_bundle(tmp_path, frozenset({"python"}))
+    assert bundle.percent_for(python) is None
+    assert bundle.percent_for(typescript) == 100.0
+
+    own = tmp_path / "target" / "coverage" / "python" / "lcov.info"
+    own.parent.mkdir(parents=True)
+    own.write_text("SF:src/app.py\nDA:1,1\nend_of_record\n", encoding="utf-8")
+    assert load_bundle(tmp_path, frozenset({"python"})).percent_for(python) == 100.0
