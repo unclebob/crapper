@@ -409,15 +409,14 @@ def _ensure_python_module(py: str, package: Path, module: str) -> bool:
     if shadow is not None:
         _warn(f"{shadow} shadows the {module} package, so `python -m {module}` cannot run.")
         return False
+    if shutil.which("uv") is None:
+        _warn(f"uv is not installed, so {module} cannot be installed for Python coverage.")
+        return False
     _warn(
-        f"Installing {module} for Python coverage. "
+        f"Installing {module} for Python coverage with uv. "
         "The project requirements are left unchanged."
     )
-    code = run_shell(
-        [py, "-m", "pip", "install", "--disable-pip-version-check", module],
-        package,
-    )
-    return code == 0
+    return run_shell(["uv", "pip", "install", "--python", py, module], package) == 0
 
 
 def rust_coverage_command(kind: str, report: Path) -> list[str]:

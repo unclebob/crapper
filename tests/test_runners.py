@@ -420,8 +420,9 @@ def test_missing_python_module_is_installed(tmp_path, monkeypatch):
         return 0
 
     monkeypatch.setattr("crapper.runners.run_shell", shell)
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda name: f"/bin/{name}")
     assert _ensure_python_module("python3", tmp_path, "coverage") is True
-    assert any("pip install" in _as_text(command) for command in commands)
+    assert commands[-1] == ["uv", "pip", "install", "--python", "python3", "coverage"]
     commands.clear()
 
     def already(_command, _cwd):
@@ -707,3 +708,12 @@ def test_a_local_coverage_folder_is_reported_and_not_installed_over(tmp_path, mo
     assert _ensure_python_module(sys.executable, tmp_path, "coverage") is False
     assert f"{tmp_path / 'coverage'} shadows the coverage package" in capsys.readouterr().err
     assert not any("install" in command for command in commands)
+
+
+def test_a_missing_module_is_not_installed_without_uv(tmp_path, monkeypatch, capsys):
+    commands = []
+    monkeypatch.setattr("crapper.runners.run_shell", lambda command, _cwd: commands.append(command) or 1)
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda _name: None)
+    assert _ensure_python_module("python3", tmp_path, "coverage") is False
+    assert commands == [["python3", "-m", "coverage", "--version"]]
+    assert "uv is not installed, so coverage cannot be installed" in capsys.readouterr().err

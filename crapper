@@ -3,7 +3,7 @@
 ROOT=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 PY="$ROOT/.venv/bin/python"
 if [ ! -x "$PY" ]; then
-  python3 -m venv "$ROOT/.venv"
-  "$ROOT/.venv/bin/pip" install -e "$ROOT"
+  command -v uv >/dev/null 2>&1 || { echo "crapper needs uv: https://docs.astral.sh/uv/" >&2; exit 127; }
+  uv venv -q "$ROOT/.venv" && uv pip install -q --python "$PY" -e "$ROOT" || exit 1
 fi
 exec "$PY" -m crapper "$@"
