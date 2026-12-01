@@ -1,10 +1,12 @@
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
 from crapper.discover import is_test_file
 from crapper.runners import (
+    CoverageRun,
     PackageJsonError,
     _clean_clojure,
     _clean_dir,
@@ -94,7 +96,7 @@ def test_an_npm_coverage_script_does_not_install_a_provider(tmp_path, monkeypatc
         "crapper.runners._ensure_vitest_coverage",
         lambda package: (_ for _ in ()).throw(AssertionError(package)),
     )
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun()
     assert commands == [["npm", "run", "coverage"]]
 
 
@@ -413,13 +415,14 @@ def test_missing_python_module_is_installed(tmp_path, monkeypatch):
 
     def shell(command, _cwd):
         commands.append(command)
-        if _as_text(command).startswith("python3 -c"):
+        if _as_text(command).startswith("python3 -m coverage --version"):
             return 1
         return 0
 
     monkeypatch.setattr("crapper.runners.run_shell", shell)
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda name: f"/bin/{name}")
     assert _ensure_python_module("python3", tmp_path, "coverage") is True
-    assert any("pip install" in _as_text(command) for command in commands)
+    assert commands[-1] == ["uv", "pip", "install", "--python", "python3", "coverage"]
     commands.clear()
 
     def already(_command, _cwd):
@@ -689,5 +692,28 @@ def test_python_and_rust_reports_are_created_again(tmp_path, monkeypatch, capsys
 
 
 def test_a_successful_custom_coverage_command_is_quiet(tmp_path, capsys):
-    assert run_coverage(tmp_path, [], "true") == 0
+    assert run_coverage(tmp_path, [], "true") == CoverageRun()
     assert "exited" not in capsys.readouterr().err
+
+
+def test_a_local_coverage_folder_is_reported_and_not_installed_over(tmp_path, monkeypatch, capsys):
+    (tmp_path / "coverage").mkdir()
+    commands = []
+
+    def shell(command, cwd):
+        commands.append(_as_text(command))
+        return run_shell(command, cwd)
+
+    monkeypatch.setattr("crapper.runners.run_shell", shell)
+    assert _ensure_python_module(sys.executable, tmp_path, "coverage") is False
+    assert f"{tmp_path / 'coverage'} shadows the coverage package" in capsys.readouterr().err
+    assert not any("install" in command for command in commands)
+
+
+def test_a_missing_module_is_not_installed_without_uv(tmp_path, monkeypatch, capsys):
+    commands = []
+    monkeypatch.setattr("crapper.runners.run_shell", lambda command, _cwd: commands.append(command) or 1)
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda _name: None)
+    assert _ensure_python_module("python3", tmp_path, "coverage") is False
+    assert commands == [["python3", "-m", "coverage", "--version"]]
+    assert "uv is not installed, so coverage cannot be installed" in capsys.readouterr().err

@@ -11,6 +11,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from crapper.discover import is_test_file, language_of
@@ -392,18 +393,30 @@ def python_coverage_commands(
     return run, lcov
 
 
+def _shadow(package: Path, module: str) -> Path | None:
+    """A local file or folder that `python -m <module>` would import instead of the package."""
+
+    for candidate in (package / module, package / f"{module}.py"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def _ensure_python_module(py: str, package: Path, module: str) -> bool:
-    if run_shell([py, "-c", f"import {module}"], package) == 0:
+    if run_shell([py, "-m", module, "--version"], package) == 0:
         return True
+    shadow = _shadow(package, module)
+    if shadow is not None:
+        _warn(f"{shadow} shadows the {module} package, so `python -m {module}` cannot run.")
+        return False
+    if shutil.which("uv") is None:
+        _warn(f"uv is not installed, so {module} cannot be installed for Python coverage.")
+        return False
     _warn(
-        f"Installing {module} for Python coverage. "
+        f"Installing {module} for Python coverage with uv. "
         "The project requirements are left unchanged."
     )
-    code = run_shell(
-        [py, "-m", "pip", "install", "--disable-pip-version-check", module],
-        package,
-    )
-    return code == 0
+    return run_shell(["uv", "pip", "install", "--python", py, module], package) == 0
 
 
 def rust_coverage_command(kind: str, report: Path) -> list[str]:
@@ -432,10 +445,10 @@ def _modules_with(files: list[Path], suffix: str, marker: str, root: Path) -> li
     return sorted(modules)
 
 
-def _cover_clojure(root: Path) -> None:
+def _cover_clojure(root: Path) -> list[Path]:
     if not (root / "deps.edn").is_file() and not (root / "bb.edn").is_file():
         _warn("No deps.edn or bb.edn; skipping Clojure coverage.")
-        return
+        return [root]
     _clean_clojure(root)
     code = run_shell(["clj", "-M:cov", "--lcov"], root)
     if code != 0:
@@ -443,13 +456,16 @@ def _cover_clojure(root: Path) -> None:
         code = run_shell(["clj", "-M:cov"], root)
     if code != 0:
         _warn(f"Clojure coverage exited {code}. Clojure coverage will score 0%.")
+        return [root]
+    return []
 
 
-def _cover_java(root: Path, files: list[Path]) -> None:
+def _cover_java(root: Path, files: list[Path]) -> list[Path]:
     modules = _modules_with(files, ".java", "pom.xml", root)
     if not modules:
         _warn("No pom.xml; skipping Java coverage.")
-        return
+        return [root]
+    failed = []
     for module in modules:
         _clean_dir(module / "target" / "site" / "jacoco")
         exec_file = module / "target" / "jacoco.exec"
@@ -458,13 +474,16 @@ def _cover_java(root: Path, files: list[Path]) -> None:
         code = run_shell(_MAVEN, module)
         if code != 0:
             _warn(f"Java coverage exited {code} in {module}. Java coverage will score 0%.")
+            failed.append(module)
+    return failed
 
 
-def _cover_go(root: Path, files: list[Path]) -> None:
+def _cover_go(root: Path, files: list[Path]) -> list[Path]:
     modules = _modules_with(files, ".go", "go.mod", root)
     if not modules:
         _warn("No go.mod; skipping Go coverage.")
-        return
+        return [root]
+    failed = []
     for module in modules:
         profile = module / "target" / "coverage" / "go" / "coverage.out"
         profile.parent.mkdir(parents=True, exist_ok=True)
@@ -473,6 +492,8 @@ def _cover_go(root: Path, files: list[Path]) -> None:
         code = run_shell(["go", "test", "./...", f"-coverprofile={profile}"], module)
         if code != 0:
             _warn(f"Go coverage exited {code} in {module}. Go coverage will score 0%.")
+            failed.append(module)
+    return failed
 
 
 def _prepare_report(report: Path) -> None:
@@ -481,27 +502,32 @@ def _prepare_report(report: Path) -> None:
     report.parent.mkdir(parents=True, exist_ok=True)
 
 
-def _cover_typescript(root: Path, files: list[Path]) -> None:
+def _cover_typescript(root: Path, files: list[Path]) -> list[Path]:
     packages = typescript_packages(root, files)
     if not packages:
         _warn("No package.json; skipping TypeScript coverage.")
-        return
-    for package in packages:
-        report = _coverage_report(root, package, "typescript")
-        try:
-            command = typescript_command(package, files, report.parent)
-        except PackageJsonError as exc:
-            _warn(str(exc))
-            continue
-        if command is None:
-            _warn(f"No package.json test script in {package}; skipping TypeScript coverage.")
-            continue
-        if _needs_vitest_provider(command) and not _ensure_vitest_coverage(package):
-            continue
-        _prepare_report(report)
-        code = run_shell(command, package)
-        if code != 0:
-            _warn(f"TypeScript coverage exited {code} in {package}. TypeScript coverage will score 0%.")
+        return [root]
+    return [package for package in packages if not _cover_typescript_package(root, package, files)]
+
+
+def _cover_typescript_package(root: Path, package: Path, files: list[Path]) -> bool:
+    report = _coverage_report(root, package, "typescript")
+    try:
+        command = typescript_command(package, files, report.parent)
+    except PackageJsonError as exc:
+        _warn(str(exc))
+        return False
+    if command is None:
+        _warn(f"No package.json test script in {package}; skipping TypeScript coverage.")
+        return False
+    if _needs_vitest_provider(command) and not _ensure_vitest_coverage(package):
+        return False
+    _prepare_report(report)
+    code = run_shell(command, package)
+    if code != 0:
+        _warn(f"TypeScript coverage exited {code} in {package}. TypeScript coverage will score 0%.")
+        return False
+    return True
 
 
 def _needs_vitest_provider(command: list[str]) -> bool:
@@ -521,33 +547,40 @@ def _python_kind(py: str, package: Path) -> str:
 
 def _record_python_lcov(
     package: Path, code: int, data_file: Path, lcov_cmd: str | list[str]
-) -> None:
+) -> bool:
+    """Write the LCOV report from the data file. True when a report was written."""
+
     if not data_file.exists():
         if code != 0:
             _warn(f"Python coverage exited {code} in {package}. Python coverage will score 0%.")
-        return
+        return False
     lcov_code = run_shell(lcov_cmd, package)
     if lcov_code != 0:
         _warn(f"coverage lcov exited {lcov_code} in {package}. Python coverage will score 0%.")
-    elif code != 0:
+        return False
+    if code != 0:
         _warn(f"Python tests exited {code} in {package}. Coverage was still recorded.")
+    return True
 
 
-def _cover_python(root: Path, files: list[Path]) -> None:
-    for package in python_roots(root, files):
-        report = _coverage_report(root, package, "python")
-        py = _python_executable(package)
-        if not _ensure_python_module(py, package, "coverage"):
-            _warn(f"coverage is missing in {package}. Python coverage will score 0%.")
-            continue
-        report.parent.mkdir(parents=True, exist_ok=True)
-        data_file = report.parent / ".coverage"
-        report.unlink(missing_ok=True)
-        data_file.unlink(missing_ok=True)
-        run_cmd, lcov_cmd = python_coverage_commands(
-            py, _python_kind(py, package), data_file, report, python_sources(package, files)
-        )
-        _record_python_lcov(package, run_shell(run_cmd, package), data_file, lcov_cmd)
+def _cover_python(root: Path, files: list[Path]) -> list[Path]:
+    return [package for package in python_roots(root, files) if not _cover_python_package(root, package, files)]
+
+
+def _cover_python_package(root: Path, package: Path, files: list[Path]) -> bool:
+    report = _coverage_report(root, package, "python")
+    py = _python_executable(package)
+    if not _ensure_python_module(py, package, "coverage"):
+        _warn(f"coverage is missing in {package}. Python coverage will score 0%.")
+        return False
+    report.parent.mkdir(parents=True, exist_ok=True)
+    data_file = report.parent / ".coverage"
+    report.unlink(missing_ok=True)
+    data_file.unlink(missing_ok=True)
+    run_cmd, lcov_cmd = python_coverage_commands(
+        py, _python_kind(py, package), data_file, report, python_sources(package, files)
+    )
+    return _record_python_lcov(package, run_shell(run_cmd, package), data_file, lcov_cmd)
 
 
 def swift_test_command() -> list[str]:
@@ -811,7 +844,7 @@ def _swift_sources_outside(files: list[Path], packages: list[Path]) -> list[Path
     return found
 
 
-def _export_swift_package(root: Path, package: Path) -> None:
+def _export_swift_package(root: Path, package: Path) -> bool:
     profdata = swift_profdata(package)
     binary = swift_test_binary(package)
     tool = llvm_cov_tool()
@@ -819,68 +852,72 @@ def _export_swift_package(root: Path, package: Path) -> None:
     if profdata is None or binary is None or tool is None:
         _remove_file(report)
         _warn(f"Swift coverage data is missing in {package}. Swift coverage will score 0%.")
-        return
+        return False
     code = write_command_output(swift_export_command(tool, binary, profdata), package, report)
     if code != 0:
         _remove_file(report)
         _warn(f"llvm-cov export exited {code} in {package}. Swift coverage will score 0%.")
+        return False
+    return True
 
 
-def _cover_swift_package(root: Path, package: Path) -> None:
+def _cover_swift_package(root: Path, package: Path) -> bool:
     _remove_file(_swift_report(root, package))
     if shutil.which("swift") is None:
         _warn(f"swift is not installed. Swift coverage will score 0% in {package}.")
-        return
+        return False
     code = run_shell(swift_test_command(), package)
     if code != 0:
         _warn(f"Swift coverage exited {code} in {package}. Swift coverage will score 0%.")
-        return
-    _export_swift_package(root, package)
+        return False
+    return _export_swift_package(root, package)
 
 
-def _cover_xcode(root: Path, project: Path) -> None:
+def _cover_xcode(root: Path, project: Path) -> bool:
     exported = _swift_report(root, project).parent / "xccov.json"
     _remove_file(exported)
     if shutil.which("xcodebuild") is None:
         _warn(f"xcodebuild is not installed. Swift coverage will score 0% for {project.name}.")
-        return
+        return False
     schemes = xcode_schemes(project)
     if not schemes:
         _warn(f"No shared Xcode scheme in {project}. Swift coverage will score 0%.")
-        return
+        return False
     result = exported.parent / "Test.xcresult"
     if result.exists():
         shutil.rmtree(result)
     code = run_shell(xcode_test_command(project, schemes[0], result), project.parent)
     if code != 0:
         _warn(f"Xcode coverage exited {code} in {project}. Swift coverage will score 0%.")
-        return
+        return False
     code = write_command_output(xcode_export_command(result), project.parent, exported)
     if code != 0:
         _remove_file(exported)
         _warn(f"xccov exited {code} in {project}. Swift coverage will score 0%.")
+        return False
+    return True
 
 
-def _cover_swift(root: Path, files: list[Path]) -> None:
+def _cover_swift(root: Path, files: list[Path]) -> list[Path]:
     packages = swift_packages(root, files)
-    for package in packages:
-        _cover_swift_package(root, package)
-    for project in xcode_projects(root, _swift_sources_outside(files, packages)):
-        _cover_xcode(root, project)
+    failed = [package for package in packages if not _cover_swift_package(root, package)]
+    projects = xcode_projects(root, _swift_sources_outside(files, packages))
+    return failed + [project for project in projects if not _cover_xcode(root, project)]
 
 
-def _cover_clojure_files(root: Path, _files: list[Path]) -> None:
-    _cover_clojure(root)
+def _cover_clojure_files(root: Path, _files: list[Path]) -> list[Path]:
+    return _cover_clojure(root)
 
 
-def _cover_rust(root: Path, files: list[Path]) -> None:
+def _cover_rust(root: Path, files: list[Path]) -> list[Path]:
     modules = rust_modules(root, files)
     if not modules:
         _warn("No Cargo.toml; skipping Rust coverage.")
-        return
+        return [root]
     kind = _rust_kind()
     if kind is None:
-        return
+        return modules
+    failed = []
     for module in modules:
         report = _coverage_report(root, module, "rust")
         report.parent.mkdir(parents=True, exist_ok=True)
@@ -888,6 +925,8 @@ def _cover_rust(root: Path, files: list[Path]) -> None:
         code = run_shell(rust_coverage_command(kind, report), module)
         if code != 0:
             _warn(f"Rust coverage exited {code} in {module}. Rust coverage will score 0%.")
+            failed.append(module)
+    return failed
 
 
 _COVERERS = {
@@ -901,19 +940,34 @@ _COVERERS = {
 }
 
 
-def _cover_present(root: Path, files: list[Path]) -> None:
+def _cover_present(root: Path, files: list[Path]) -> list[tuple[str, Path]]:
     languages = _languages_in(files)
+    failed: list[tuple[str, Path]] = []
     for language in ("clojure", "java", "go", "typescript", "python", "rust", "swift"):
         if language in languages:
-            _COVERERS[language](root, files)
+            failed.extend((language, place) for place in _COVERERS[language](root, files))
+    return failed
 
 
-def run_coverage(root: Path, files: list[Path], command: str | None) -> int:
+@dataclass(frozen=True)
+class CoverageRun:
+    """What a coverage run did.
+
+    `status` is the custom command's exit status, or 0 for the per-language
+    runs. A non-zero status means the caller must not read reports already
+    on disk. `failed` lists each (language, module) whose coverage tool did
+    not produce a report; that code scores 0%.
+    """
+
+    status: int = 0
+    failed: tuple[tuple[str, Path], ...] = ()
+
+
+def run_coverage(root: Path, files: list[Path], command: str | None) -> CoverageRun:
     """Generate coverage reports for the languages present in `files`.
 
-    Returns the custom command's status. A non-zero status means the caller
-    must not read reports already on disk. Per-language runs return 0; a
-    failed tool is reported and that language scores 0% when it wrote nothing.
+    Failures are reported and do not stop analysis; `CoverageRun.failed`
+    says where they happened.
     """
 
     root = root.resolve()
@@ -924,7 +978,7 @@ def run_coverage(root: Path, files: list[Path], command: str | None) -> int:
                 f"Coverage command exited {code}. "
                 "Reports already on disk will not be read."
             )
-        return code
+            return CoverageRun(code, (("coverage command", root),))
+        return CoverageRun()
 
-    _cover_present(root, files)
-    return 0
+    return CoverageRun(failed=tuple(_cover_present(root, files)))

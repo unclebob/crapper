@@ -5,10 +5,11 @@ from __future__ import annotations
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from crapper.analyze import analyze_files
-from crapper.coverage import CoverageBundle, load_bundle
+from crapper.coverage import CoverageBundle, load_bundle, report_paths
 from crapper.discover import (
     CLOJURE_TEST_SUFFIXES,
     GO_TEST_SUFFIX,
@@ -21,7 +22,7 @@ from crapper.discover import (
 )
 from crapper.metrics import write_metrics
 from crapper.report import format_report
-from crapper.runners import run_coverage
+from crapper.runners import CoverageRun, run_coverage
 
 _SKIPPED_DIRS = ", ".join(sorted(SKIP_DIRS | TEST_DIRS))
 _TEST_PATTERNS = ", ".join(
@@ -60,6 +61,8 @@ Options:
   --coverage-command <cmd>      Run this command instead of the per-language
                                 coverage tools, then read the reports it wrote.
   --threshold <number>          Exit 2 when the worst CRAP score is above this.
+  --strict-coverage             Exit 3 when a language's coverage run failed.
+                                That language would otherwise score 0%.
 
 Arguments:
   path              File or directory to analyze. Test paths are included when
@@ -104,6 +107,7 @@ class Options:
     coverage_command: str | None = None
     threshold: float | None = None
     changed: bool = False
+    strict_coverage: bool = False
 
 
 def _take(args: list[str], index: int, option: str) -> str:
@@ -142,6 +146,7 @@ _FLAGS = {
     "--no-coverage": "no_coverage",
     "--use-existing-coverage": "use_existing_coverage",
     "--changed": "changed",
+    "--strict-coverage": "strict_coverage",
 }
 
 
@@ -307,15 +312,42 @@ def _show_help(options: Options) -> int:
     return options.exit_code
 
 
-def _coverage_bundle(options: Options, root: Path, files: list[Path]):
+def _coverage_bundle(
+    options: Options, root: Path, files: list[Path]
+) -> tuple[CoverageBundle | None, CoverageRun]:
     if options.no_coverage:
-        return None
+        return None, CoverageRun()
     if options.use_existing_coverage:
-        return load_bundle(root)
-    status = run_coverage(root, files, options.coverage_command)
-    if options.coverage_command and status not in (0, None):
-        return CoverageBundle()
-    return load_bundle(root)
+        return load_bundle(root), CoverageRun()
+    coverage_run = run_coverage(root, files, options.coverage_command)
+    if coverage_run.status != 0:
+        return CoverageBundle(), coverage_run
+    return load_bundle(root), coverage_run
+
+
+def _shown(path: Path, root: Path) -> str:
+    return path.relative_to(root).as_posix() if path.is_relative_to(root) else str(path)
+
+
+def _list_reports(root: Path, files: list[Path]) -> None:
+    """Name each report read, and flag one older than the newest scored file."""
+
+    newest = max(path.stat().st_mtime for path in files)
+    for report in report_paths(root):
+        mtime = report.stat().st_mtime
+        stamp = datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M")
+        stale = " STALE: older than the newest source file" if mtime < newest else ""
+        print(f"coverage report: {_shown(report, root)} ({stamp}){stale}", file=sys.stderr)
+
+
+def _failed_status(options: Options, root: Path, coverage_run: CoverageRun) -> int:
+    if not coverage_run.failed:
+        return 0
+    places = ", ".join(
+        f"{language} ({_shown(place, root)})" for language, place in coverage_run.failed
+    )
+    print(f"Coverage FAILED for: {places}", file=sys.stderr)
+    return 3 if options.strict_coverage else 0
 
 
 def _threshold_status(options: Options, entries) -> int:
@@ -346,11 +378,15 @@ def run(argv: list[str] | None = None) -> int:
         print("No source files to analyze.")
         return 0
 
-    entries = analyze_files(files, root, _coverage_bundle(options, root, files))
+    bundle, coverage_run = _coverage_bundle(options, root, files)
+    if bundle is not None and coverage_run.status == 0:
+        _list_reports(root, files)
+    entries = analyze_files(files, root, bundle)
     metrics = write_metrics(entries, root)
     print(format_report(entries), end="", flush=True)
     print(f"Wrote {metrics}", file=sys.stderr)
-    return _threshold_status(options, entries)
+    threshold = _threshold_status(options, entries)
+    return _failed_status(options, root, coverage_run) or threshold
 
 
 def main(argv: list[str] | None = None) -> None:
