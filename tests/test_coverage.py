@@ -25,6 +25,11 @@ def function(**kwargs):
     return Function(**defaults)
 
 
+def test_a_single_covered_form_is_kept():
+    html = '<span title="1 out of 1 forms covered">   4&nbsp;</span>'
+    assert parse_form_coverage(html) == {4: (1, 1)}
+
+
 def test_cloverage_form_counts_and_lcov_lines():
     html = '<span class="pc" title="1 out of 2 forms covered">   4&nbsp;&nbsp;(if x 1)</span>'
     assert parse_form_coverage(html) == {4: (1, 2)}
@@ -56,6 +61,18 @@ def test_lcov_branch_records_override_line_hits():
         namespace="demo.app",
     )
     assert bundle.percent_for(scored) == 50.0
+
+
+def test_an_untaken_branch_is_not_a_hit():
+    text = "SF:src/demo/app.ts\nDA:3,1\nBRDA:3,0,0,0\nend_of_record\n"
+    assert parse_lcov(text)["src/demo/app.ts"].branches[3] == (0, 1)
+
+
+def test_a_branch_count_that_is_not_a_number_is_ignored():
+    text = "SF:src/demo/app.ts\nDA:3,1\nBRDA:3,0,0,nope\nend_of_record\n"
+    parsed = parse_lcov(text)["src/demo/app.ts"]
+    assert parsed[3] == (1, 1)
+    assert 3 not in parsed.branches
 
 
 def test_a_branchless_span_keeps_line_coverage():
@@ -158,3 +175,51 @@ def test_load_bundle_merges_each_report(tmp_path):
     assert bundle.percent_for(function(start_line=3, end_line=4)) == 50.0
     assert bundle.go_profile is not None
     assert bundle.jacoco is not None
+    assert "src/demo/core.clj" in bundle.form_html
+    assert "index" not in bundle.form_html
+
+
+def _go_module(module_dir, module_line, profile_text):
+    module_dir.mkdir(parents=True, exist_ok=True)
+    (module_dir / "go.mod").write_text(f"{module_line}\n\ngo 1.21\n", encoding="utf-8")
+    profile = module_dir / "target" / "coverage" / "go" / "coverage.out"
+    profile.parent.mkdir(parents=True)
+    profile.write_text(profile_text, encoding="utf-8")
+
+
+def test_go_coverage_names_a_nested_file_by_its_module_import_path(tmp_path):
+    # `go test` keys a profile by import path. The module is `example.com/api`
+    # but its directory is `svc`, so no suffix of `svc/calc/calc.go` names it.
+    _go_module(
+        tmp_path / "svc",
+        "module example.com/api // the service",
+        "mode: set\n"
+        "example.com/api/calc/calc.go:4.2,4.11 1 1\n"
+        "example.com/api/calc/calc.go:5.3,6.1 1 0\n",
+    )
+    bundle = load_bundle(tmp_path)
+    scored = function(language="go", path="svc/calc/calc.go", start_line=3, end_line=7)
+    assert bundle.percent_for(scored) == 50.0
+
+
+def test_go_coverage_reads_a_quoted_module_path(tmp_path):
+    _go_module(
+        tmp_path / "cli",
+        'module "github.com/acme/tool"',
+        "mode: set\n"
+        "github.com/acme/tool/main.go:1.1,2.2 1 1\n"
+        "github.com/acme/tool/cmd/main.go:1.1,2.2 1 0\n",
+    )
+    bundle = load_bundle(tmp_path)
+    assert bundle.percent_for(function(language="go", path="cli/main.go", start_line=1, end_line=2)) == 100.0
+    assert bundle.percent_for(function(language="go", path="cli/cmd/main.go", start_line=1, end_line=2)) == 0.0
+
+
+def test_go_coverage_falls_back_to_the_path_without_a_module_name(tmp_path):
+    profile = tmp_path / "target" / "coverage" / "go" / "coverage.out"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("mode: set\nproj/board.go:1.1,2.2 1 1\n", encoding="utf-8")
+    scored = function(language="go", path="board.go", start_line=1, end_line=2)
+    assert load_bundle(tmp_path).percent_for(scored) == 100.0
+    (tmp_path / "go.mod").write_text("go 1.21\n", encoding="utf-8")
+    assert load_bundle(tmp_path).percent_for(scored) == 100.0
