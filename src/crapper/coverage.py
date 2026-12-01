@@ -873,23 +873,29 @@ def _merge_go(root: Path) -> dict[str, list[tuple[int, int, int, int]]]:
     return merged
 
 
-def _merge_jacoco(root: Path) -> dict[str, list[JacocoMethod]]:
+def _jacoco_paths(root: Path) -> list[Path]:
     paths = [root / "target" / "site" / "jacoco" / "jacoco.xml"]
     paths.extend(root.glob("*/target/site/jacoco/jacoco.xml"))
     paths.extend(root.glob("*/*/target/site/jacoco/jacoco.xml"))
+    return paths
+
+
+def _merge_jacoco(root: Path) -> dict[str, list[JacocoMethod]]:
     merged: dict[str, list[JacocoMethod]] = {}
-    for text in _merge_texts(paths):
+    for text in _merge_texts(_jacoco_paths(root)):
         for key, methods in parse_jacoco_index(text).items():
             merged.setdefault(key, []).extend(methods)
     return merged
 
 
+def _form_paths(root: Path) -> list[Path]:
+    return sorted((root / "target" / "coverage").rglob("*.html"))
+
+
 def _merge_forms(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
     coverage_dir = root / "target" / "coverage"
     found: dict[str, dict[int, tuple[int, int]]] = {}
-    if not coverage_dir.is_dir():
-        return found
-    for html_path in coverage_dir.rglob("*.html"):
+    for html_path in _form_paths(root):
         text = _read(html_path)
         if not text or "forms covered" not in text:
             continue
@@ -910,14 +916,29 @@ def _merge_swift_text(merged: dict[str, SwiftFile], text: str) -> None:
         current.summaries.extend(record.summaries)
 
 
+def _swift_paths(root: Path) -> list[Path]:
+    return sorted((root / "target" / "coverage" / "swift").rglob("*.json"))
+
+
 def _merge_swift(root: Path) -> dict[str, SwiftFile]:
-    coverage = root / "target" / "coverage" / "swift"
-    if not coverage.is_dir():
-        return {}
     merged: dict[str, SwiftFile] = {}
-    for text in _merge_texts(sorted(coverage.rglob("*.json"))):
+    for text in _merge_texts(_swift_paths(root)):
         _merge_swift_text(merged, text)
     return merged
+
+
+def report_paths(root: Path) -> list[Path]:
+    """Every report file `load_bundle` would read, once each."""
+
+    candidates = (
+        _lcov_paths(root)
+        + _go_report_paths(root)
+        + _jacoco_paths(root)
+        + _form_paths(root)
+        + _swift_paths(root)
+    )
+    found = {path.resolve() for path in candidates if path.is_file()}
+    return sorted(found)
 
 
 def load_bundle(root: Path) -> CoverageBundle:

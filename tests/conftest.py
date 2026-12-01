@@ -6,7 +6,9 @@ That would delete `target/coverage` and recurse into this suite.
 
 import pytest
 
+from crapper.runners import CoverageRun
+
 
 @pytest.fixture(autouse=True)
 def do_not_launch_project_coverage(monkeypatch):
-    monkeypatch.setattr("crapper.cli.run_coverage", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("crapper.cli.run_coverage", lambda *_args, **_kwargs: CoverageRun())

@@ -28,7 +28,12 @@ The first run creates `.venv` and installs the tool. From a project root it walk
 ./crapper --changed                      # git additions and edits
 ./crapper combat                         # path fragment, same idea as crap4clj
 ./crapper --threshold 30                 # exit 2 when the worst score is higher
+./crapper --strict-coverage              # exit 3 when a coverage run failed
 ```
+
+stderr names each coverage report read, with its time, and marks one older
+than the newest scored file `STALE`. A coverage run that fails is named again
+after the table, in `Coverage FAILED for: ...`.
 
 ## Snapshot
 
