@@ -7,7 +7,7 @@ from crapper.cli import run
 from crapper.coverage import SwiftFile, parse_swift_coverage
 from crapper.discover import is_test_file, iter_source_files
 from crapper.languages.swift import functions_in_source
-from crapper.runners import llvm_cov_tool, run_coverage, swift_export_command, swift_test_binary
+from crapper.runners import CoverageRun, llvm_cov_tool, run_coverage, swift_export_command, swift_test_binary
 
 _FIXTURES = Path(__file__).parent / "fixtures" / "swift"
 _BOX = (_FIXTURES / "Box.swift").read_text(encoding="utf-8")
@@ -683,7 +683,7 @@ def test_a_swift_package_exports_llvm_cov_json(tmp_path, monkeypatch, capsys):
     )
     monkeypatch.setattr("crapper.runners.run_shell", shell)
     monkeypatch.setattr("crapper.runners.write_command_output", export)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun()
     assert commands == [["swift", "test", "--enable-code-coverage"]]
     assert exports == [
         [
@@ -720,7 +720,7 @@ def test_an_xcode_app_exports_an_xccov_report(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("crapper.runners.run_shell", shell)
     monkeypatch.setattr("crapper.runners.write_command_output", export)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun()
     assert len(commands) == 1
     command = commands[0]
     assert command[:8] == [
@@ -794,7 +794,7 @@ def test_xcode_without_a_shared_scheme_does_not_build(tmp_path, monkeypatch, cap
         "crapper.runners.run_shell",
         lambda command, cwd: (_ for _ in ()).throw(AssertionError(command)),
     )
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun(failed=(("swift", tmp_path.resolve() / "App.xcodeproj"),))
     assert "No shared Xcode scheme" in capsys.readouterr().err
 
 
@@ -828,7 +828,7 @@ def test_llvm_cov_exports_the_test_binary_not_the_dsym(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: 0)
     monkeypatch.setattr("crapper.runners.write_command_output", export)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun()
     assert exports[0][-1] == str(binary)
 
 
@@ -853,7 +853,7 @@ def test_a_linux_xctest_file_is_the_swift_test_binary(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: 0)
     monkeypatch.setattr("crapper.runners.write_command_output", export)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun()
     assert exports[0][-1] == str(binary)
 
 
@@ -940,7 +940,7 @@ def test_xcrun_finds_llvm_cov_when_it_is_not_beside_swift(tmp_path, monkeypatch)
     )
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: 0)
     monkeypatch.setattr("crapper.runners.write_command_output", export)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun()
     assert exports == [
         [str(llvm), "export", f"-instr-profile={profdata}", str(binary)]
     ]
@@ -1175,7 +1175,7 @@ def test_a_failed_swift_run_forgets_the_previous_report(tmp_path, monkeypatch):
         lambda name: "/usr/bin/swift" if name == "swift" else None,
     )
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: 1)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun(failed=(("swift", tmp_path.resolve()),))
     assert ':name "choose", :namespace "Demo", :complexity 2, :coverage 0.0, :crap 6.0' in _snapshot(tmp_path)
 
 
@@ -1198,7 +1198,7 @@ def test_a_failed_llvm_cov_export_is_not_scored(tmp_path, monkeypatch):
     )
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: 0)
     monkeypatch.setattr("crapper.runners.write_command_output", export)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun(failed=(("swift", tmp_path.resolve()),))
     assert ':name "choose", :namespace "Demo", :complexity 2, :coverage 0.0, :crap 6.0' in _snapshot(tmp_path)
 
 
@@ -1216,7 +1216,7 @@ def test_a_failed_xcode_run_forgets_the_previous_report(tmp_path, monkeypatch):
         lambda name: "/usr/bin/xcodebuild" if name == "xcodebuild" else None,
     )
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: 1)
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun(failed=(("swift", tmp_path.resolve() / "App.xcodeproj"),))
     assert ':name "choose", :namespace "Demo", :complexity 2, :coverage 0.0, :crap 6.0' in _snapshot(tmp_path)
 
 
@@ -1234,7 +1234,7 @@ def test_swift_export_needs_the_profile_the_binary_and_llvm_cov(tmp_path, monkey
         "crapper.runners.write_command_output",
         lambda command, cwd, destination: exports.append(command) or 0,
     )
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun(failed=(("swift", tmp_path.resolve()),))
     assert exports == []
     assert "Swift coverage data is missing" in capsys.readouterr().err
 
@@ -1244,7 +1244,7 @@ def test_swift_without_a_toolchain_does_not_run_a_command(tmp_path, monkeypatch,
     source = _plant(tmp_path, "Sources/Demo/Box.swift", "func open() {}\n")
     monkeypatch.setattr("crapper.runners.shutil.which", lambda name: None)
     monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: (_ for _ in ()).throw(AssertionError(command)))
-    assert run_coverage(tmp_path, [source], None) == 0
+    assert run_coverage(tmp_path, [source], None) == CoverageRun(failed=(("swift", tmp_path.resolve()),))
     assert "swift is not installed" in capsys.readouterr().err
 
 
