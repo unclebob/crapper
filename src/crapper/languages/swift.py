@@ -49,6 +49,7 @@ from crapper.languages.treesitter import (
     end_line,
     node_text,
     parse,
+    parser_for,
     start_line,
 )
 from crapper.runners import nearest_marker
@@ -358,7 +359,11 @@ def _target_calls(data: bytes, root) -> list:
 
 
 def _package_targets(text: str) -> list[tuple[str, str | None]]:
-    data, tree = parse(text, "swift")
+    # A Package.swift fixture can be a list of target expressions rather than
+    # a complete Swift compilation unit. Tree-sitter still recovers the calls,
+    # so do not apply the strict source-file parse check here.
+    data = text.encode("utf-8")
+    tree = parser_for("swift").parse(data)
     found = []
     for node in _target_calls(data, tree.root_node):
         name = _labeled_string(data, node, "name")
