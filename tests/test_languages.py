@@ -11,6 +11,7 @@ _SOURCES = [
     ("rust", "pub fn open() {}\n", "src/lib.rs", "open"),
     ("haskell", "module Demo where\nopen = pure ()\n", "src/Demo.hs", "open"),
     ("d", "module demo;\nint open() { return 1; }\n", "source/demo.d", "open"),
+    ("swift", "func open() {}\n", "Sources/Demo/Box.swift", "open"),
 ]
 
 

@@ -54,7 +54,7 @@ def run_shell(command: str | list[str], cwd: Path) -> int:
     return completed.returncode
 
 
-def _nearest(start: Path, marker: str, stop: Path) -> Path | None:
+def nearest_marker(start: Path, marker: str, stop: Path) -> Path | None:
     current = start if start.is_dir() else start.parent
     stop = stop.resolve()
     while True:
@@ -70,7 +70,12 @@ def _clean_dir(path: Path) -> None:
         shutil.rmtree(path)
 
 
-_COVERAGE_DIRS = {"typescript", "rust", "go", "python", "haskell", "d"}
+def _remove_file(path: Path) -> None:
+    if path.is_file():
+        path.unlink()
+
+
+_COVERAGE_DIRS = {"typescript", "rust", "go", "python", "haskell", "d", "swift"}
 
 
 def _outside_language_dirs(coverage: Path, path: Path) -> bool:
@@ -209,7 +214,7 @@ def typescript_packages(root: Path, files: list[Path]) -> list[Path]:
     for file in files:
         if language_of(file) != "typescript":
             continue
-        package = _nearest(file, "package.json", root)
+        package = nearest_marker(file, "package.json", root)
         if package is not None:
             packages.add(package.resolve())
     return sorted(packages)
@@ -410,7 +415,7 @@ def python_roots(root: Path, files: list[Path]) -> list[Path]:
             continue
         module = None
         for marker in _PYTHON_MARKERS:
-            module = _nearest(Path(file), marker, root)
+            module = nearest_marker(Path(file), marker, root)
             if module is not None:
                 break
         found.add((module or root).resolve())
@@ -508,7 +513,7 @@ def _modules_with(files: list[Path], suffix: str, marker: str, root: Path) -> li
     for file in files:
         if Path(file).suffix != suffix:
             continue
-        module = _nearest(file, marker, root)
+        module = nearest_marker(file, marker, root)
         if module is not None:
             modules.add(module)
     return sorted(modules)
@@ -650,6 +655,331 @@ def _cover_python(root: Path, files: list[Path]) -> int:
     return status
 
 
+def swift_test_command() -> list[str]:
+    return ["swift", "test", "--enable-code-coverage"]
+
+
+def swift_export_command(tool: str, binary: Path, profdata: Path) -> list[str]:
+    """argv for llvm-cov's default export, which is JSON.
+
+    Apple LLVM 21 rejects `-format=json` (`Cannot find option named 'json'`).
+    Its default export already writes `llvm.coverage.json.export`.
+    """
+
+    return [tool, "export", f"-instr-profile={profdata}", str(binary)]
+
+
+def xcode_export_command(result: Path) -> list[str]:
+    return ["xcrun", "xccov", "view", "--report", "--json", str(result)]
+
+
+def swift_packages(root: Path, files: list[Path]) -> list[Path]:
+    root = root.resolve()
+    return [module.resolve() for module in _modules_with(files, ".swift", "Package.swift", root)]
+
+
+def _first_file(package: Path, pattern: str) -> Path | None:
+    matches = [path for path in package.glob(pattern) if path.is_file()]
+    if not matches:
+        return None
+    return sorted(matches)[0]
+
+
+def swift_profdata(package: Path) -> Path | None:
+    debug = _first_file(package, ".build/**/debug/**/codecov/default.profdata")
+    if debug is not None:
+        return debug
+    return _first_file(package, ".build/**/codecov/default.profdata")
+
+
+def _part_ends_with(path: Path, suffix: str) -> bool:
+    return any(part.endswith(suffix) for part in path.parts)
+
+
+def _in_dsym(path: Path) -> bool:
+    return _part_ends_with(path, ".dSYM")
+
+
+def _in_xctest(path: Path) -> bool:
+    return _part_ends_with(path, ".xctest")
+
+
+def _named_test_file(path: Path) -> bool:
+    name = path.name
+    if name.endswith("PackageTests") or name.endswith("Tests.xctest"):
+        return True
+    return name.endswith("Tests") and _in_xctest(path)
+
+
+def _test_executable(path: Path) -> bool:
+    if not path.is_file() or _in_dsym(path):
+        return False
+    return _named_test_file(path)
+
+
+def _first_test_binary(base: Path) -> Path | None:
+    if not base.is_dir():
+        return None
+    found = sorted(path for path in base.rglob("*") if _test_executable(path))
+    if not found:
+        return None
+    return found[0]
+
+
+def _tool_stdout(name: str, args: list[str], cwd: Path | None = None) -> str | None:
+    tool = shutil.which(name)
+    if not tool:
+        return None
+    return _command_stdout([tool, *args], cwd)
+
+
+def _shown_directory(package: Path, text: str) -> Path | None:
+    stripped = text.strip()
+    if stripped == "":
+        return None
+    path = Path(stripped)
+    if not path.is_absolute():
+        path = package / path
+    return path
+
+
+def _swift_bin_path(package: Path) -> Path | None:
+    text = _tool_stdout("swift", ["build", "--show-bin-path"], package)
+    if text is None:
+        return None
+    return _shown_directory(package, text)
+
+
+def swift_test_binary(package: Path) -> Path | None:
+    """The test executable.
+
+    Prefer the directory `swift build --show-bin-path` prints. Otherwise
+    search `.build`. A current toolchain puts `NameTests` inside
+    `NameTests.xctest/Contents/MacOS`. On Linux the `.xctest` file is the
+    executable. Older toolchains call that file `PackageTests`. A dSYM is
+    debug info, not the executable.
+    """
+
+    base = _swift_bin_path(package)
+    if base is not None:
+        found = _first_test_binary(base)
+        if found is not None:
+            return found
+    return _first_test_binary(package / ".build")
+
+
+def _command_stdout(command: list[str], cwd: Path | None = None) -> str | None:
+    """Captured stdout, or None when the command cannot start or exits non-zero."""
+
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout
+
+
+def _llvm_cov_beside_swift() -> str | None:
+    swift = shutil.which("swift")
+    if not swift:
+        return None
+    sibling = Path(swift).resolve().parent / "llvm-cov"
+    if sibling.is_file():
+        return str(sibling)
+    return None
+
+
+def _llvm_cov_from_xcrun() -> str | None:
+    text = _tool_stdout("xcrun", ["--find", "llvm-cov"])
+    if text is None:
+        return None
+    path = Path(text.strip())
+    if path.is_file():
+        return str(path)
+    return None
+
+
+def llvm_cov_tool() -> str | None:
+    """llvm-cov on PATH, beside swift, or `xcrun --find llvm-cov` on a Mac."""
+
+    found = shutil.which("llvm-cov")
+    if found:
+        return found
+    sibling = _llvm_cov_beside_swift()
+    if sibling is not None:
+        return sibling
+    return _llvm_cov_from_xcrun()
+
+
+def _xcode_bundle(directory: Path) -> Path | None:
+    if not directory.is_dir():
+        return None
+    for pattern in ("*.xcworkspace", "*.xcodeproj"):
+        matches = sorted(path for path in directory.glob(pattern) if path.is_dir())
+        if matches:
+            return matches[0]
+    return None
+
+
+def _nearest_xcode(start: Path, stop: Path) -> Path | None:
+    current = start if start.is_dir() else start.parent
+    stop = stop.resolve()
+    while True:
+        bundle = _xcode_bundle(current)
+        if bundle is not None:
+            return bundle
+        if current == stop or current.parent == current:
+            return None
+        current = current.parent
+
+
+def xcode_projects(root: Path, files: list[Path]) -> list[Path]:
+    found: set[Path] = set()
+    root = root.resolve()
+    for file in files:
+        if Path(file).suffix != ".swift":
+            continue
+        bundle = _nearest_xcode(Path(file), root)
+        if bundle is not None:
+            found.add(bundle.resolve())
+    return sorted(found)
+
+
+def xcode_schemes(project: Path) -> list[str]:
+    schemes = project / "xcshareddata" / "xcschemes"
+    if not schemes.is_dir():
+        return []
+    return sorted(path.stem for path in schemes.glob("*.xcscheme"))
+
+
+def xcode_test_command(project: Path, scheme: str, result: Path) -> list[str]:
+    flag = "-workspace" if project.suffix == ".xcworkspace" else "-project"
+    return [
+        "xcodebuild",
+        "test",
+        flag,
+        str(project),
+        "-scheme",
+        scheme,
+        "-enableCodeCoverage",
+        "YES",
+        "-resultBundlePath",
+        str(result),
+    ]
+
+
+def _redirect(command: list[str], cwd: Path, destination: Path):
+    with destination.open("w", encoding="utf-8") as stdout:
+        return subprocess.run(list(command), cwd=cwd, stdout=stdout)
+
+
+def write_command_output(command: list[str], cwd: Path, destination: Path) -> int:
+    """Run a command and store its stdout. llvm-cov and xccov write JSON there."""
+
+    _warn(f"+ ({cwd}) {_show(command)} > {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        completed = _redirect(command, cwd, destination)
+    except OSError as exc:
+        _warn(f"Coverage command failed to start: {exc}")
+        return 127
+    return completed.returncode
+
+
+def _swift_report(root: Path, module: Path) -> Path:
+    return _coverage_report(root, module, "swift").with_name("llvm-cov.json")
+
+
+def _within(path: Path, directory: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(directory.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def _swift_sources_outside(files: list[Path], packages: list[Path]) -> list[Path]:
+    found = []
+    for file in files:
+        if Path(file).suffix != ".swift":
+            continue
+        if any(_within(file, package) for package in packages):
+            continue
+        found.append(Path(file))
+    return found
+
+
+def _export_swift_package(root: Path, package: Path) -> int:
+    profdata = swift_profdata(package)
+    binary = swift_test_binary(package)
+    tool = llvm_cov_tool()
+    report = _swift_report(root, package)
+    if profdata is None or binary is None or tool is None:
+        _remove_file(report)
+        _warn(f"Swift coverage data is missing in {package}. Swift coverage will score 0%.")
+        return 1
+    code = write_command_output(swift_export_command(tool, binary, profdata), package, report)
+    if code != 0:
+        _remove_file(report)
+        _warn(f"llvm-cov export exited {code} in {package}. Swift coverage will score 0%.")
+    return code
+
+
+def _cover_swift_package(root: Path, package: Path) -> int:
+    _remove_file(_swift_report(root, package))
+    if shutil.which("swift") is None:
+        _warn(f"swift is not installed. Swift coverage will score 0% in {package}.")
+        return 127
+    code = run_shell(swift_test_command(), package)
+    if code != 0:
+        _warn(f"Swift coverage exited {code} in {package}. Swift coverage will score 0%.")
+        return code
+    return _export_swift_package(root, package)
+
+
+def _cover_xcode(root: Path, project: Path) -> int:
+    exported = _swift_report(root, project).parent / "xccov.json"
+    _remove_file(exported)
+    if shutil.which("xcodebuild") is None:
+        _warn(f"xcodebuild is not installed. Swift coverage will score 0% for {project.name}.")
+        return 127
+    schemes = xcode_schemes(project)
+    if not schemes:
+        _warn(f"No shared Xcode scheme in {project}. Swift coverage will score 0%.")
+        return 1
+    result = exported.parent / "Test.xcresult"
+    if result.exists():
+        shutil.rmtree(result)
+    code = run_shell(xcode_test_command(project, schemes[0], result), project.parent)
+    if code != 0:
+        _warn(f"Xcode coverage exited {code} in {project}. Swift coverage will score 0%.")
+        return code
+    code = write_command_output(xcode_export_command(result), project.parent, exported)
+    if code != 0:
+        _remove_file(exported)
+        _warn(f"xccov exited {code} in {project}. Swift coverage will score 0%.")
+    return code
+
+
+def _cover_swift(root: Path, files: list[Path]) -> int:
+    packages = swift_packages(root, files)
+    status = 0
+    for package in packages:
+        code = _cover_swift_package(root, package)
+        status = status or code
+    for project in xcode_projects(root, _swift_sources_outside(files, packages)):
+        code = _cover_xcode(root, project)
+        status = status or code
+    return status
+
+
 def _cover_rust(root: Path, files: list[Path]) -> int:
     modules = rust_modules(root, files)
     if not modules:
@@ -718,6 +1048,7 @@ def _coverage_actions(root: Path, files: list[Path]):
         "rust": lambda: _cover_rust(root, files),
         "haskell": lambda: _cover_haskell(root, files),
         "d": lambda: _cover_d(root, files),
+        "swift": lambda: _cover_swift(root, files),
     }
 
 

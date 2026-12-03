@@ -1,4 +1,4 @@
-"""Load Cloverage, LCOV, JaCoCo, Go, Haskell HPC, and D coverage profiles.
+"""Load Cloverage, LCOV, JaCoCo, Go, Haskell HPC, D, and Swift profiles.
 
 Clojure prefers Cloverage's per-line form counts, then LCOV. Java uses JaCoCo
 instruction counters. Go uses statement profiles. LCOV scores a function by
@@ -8,6 +8,7 @@ its BRDA branch records when it has any, and by line hits otherwise.
 
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from crapper.model import Function
+from crapper.runners import nearest_marker
 
 _SPAN = re.compile(
     r'<span[^>]*title="(\d+) out of (\d+) forms covered"[^>]*>\s*(\d+)&nbsp;'
@@ -285,10 +287,7 @@ def parse_d_coverage(text: str) -> tuple[str | None, dict[int, tuple[int, int]]]
 def _branch_hit(taken: str) -> bool:
     if taken == "-":
         return False
-    try:
-        return int(taken) > 0
-    except ValueError:
-        return False
+    return int(taken) > 0
 
 
 def _add_branch(record: FileCoverage, line: int, taken: str) -> None:
@@ -381,6 +380,21 @@ def _profile_segments(profile, path: str, source_parts: list[tuple[str, ...]] | 
     return profile[key]
 
 
+_GO_MODULE = re.compile(r'^\s*module\s+"?([^"\s]+)"?', re.MULTILINE)
+
+
+def go_import_name(file: Path, stop: Path) -> str | None:
+    """The name `go test -coverprofile` gives a file: its module path plus its path in the module."""
+
+    module_dir = nearest_marker(file, "go.mod", stop)
+    if module_dir is None:
+        return None
+    found = _GO_MODULE.search(_read(module_dir / "go.mod") or "")
+    if found is None:
+        return None
+    return f"{found.group(1)}/{file.relative_to(module_dir).as_posix()}"
+
+
 def go_percent(
     profile: dict[str, list[tuple[int, int, int, int]]] | None,
     path: str,
@@ -388,7 +402,10 @@ def go_percent(
     end: int,
     source_parts: list[tuple[str, ...]] | None = None,
 ) -> float | None:
-    segments = _profile_segments(profile, path, source_parts)
+    return _segments_percent(_profile_segments(profile, path, source_parts), start, end)
+
+
+def _segments_percent(segments, start: int, end: int) -> float | None:
     if segments is None:
         return None
     total = 0
@@ -402,6 +419,354 @@ def go_percent(
     if total == 0:
         return 0.0
     return coverage_percent(covered, total)
+
+
+@dataclass
+class SwiftFile:
+    """Code regions `(start_line, end_line, count)`, or xccov summaries.
+
+    `line_covered` is the line question. The innermost region containing the
+    line is covered when its count is greater than zero, so a nested region
+    with count zero leaves those lines uncovered. A line in no region is
+    uncovered. Summaries are not regions: they still score CRAP, and
+    `line_covered` does not read them.
+
+    CRAP counts each region once, and only when its start line lies in the
+    function. A segment, used when a file has no function regions, is one
+    line (`start_line == end_line`).
+    """
+
+    regions: list[tuple[int, int, int]] = field(default_factory=list)
+    summaries: list[tuple[int, int, int]] = field(default_factory=list)
+
+    def line_covered(self, line: int) -> bool:
+        """True when the innermost region containing `line` has a count above zero."""
+
+        region = _innermost_region(self.regions, line)
+        if region is None:
+            return False
+        return region[2] > 0
+
+
+def _is_llvm(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("type") == "llvm.coverage.json.export":
+        return True
+    return isinstance(data.get("data"), list)
+
+
+def _region_count(start, end, count) -> tuple[int, int, int] | None:
+    try:
+        return int(start), int(end), int(count)
+    except (TypeError, ValueError):
+        return None
+
+
+def _code_region(region) -> tuple[int, int, int] | None:
+    """A code region. Branch, gap, skipped, and expansion regions are not lines."""
+
+    if not isinstance(region, list) or len(region) < 5:
+        return None
+    if len(region) >= 8 and region[7] not in (0, None):
+        return None
+    return _region_count(region[0], region[2], region[4])
+
+
+def _segment_counts(segment) -> bool:
+    if not segment[3]:
+        return False
+    if len(segment) >= 5 and not segment[4]:
+        return False
+    if len(segment) >= 6 and segment[5]:
+        return False
+    return True
+
+
+def _segment_region(segment) -> tuple[int, int, int] | None:
+    if not isinstance(segment, list) or len(segment) < 4:
+        return None
+    if not _segment_counts(segment):
+        return None
+    return _region_count(segment[0], segment[0], segment[2])
+
+
+def _regions_of(values, reader) -> list[tuple[int, int, int]]:
+    found = []
+    if not isinstance(values, list):
+        return found
+    for value in values:
+        parsed = reader(value)
+        if parsed is not None:
+            found.append(parsed)
+    return found
+
+
+def _region_file(region: list) -> int:
+    """File id. An index into this function's filenames, not the unit file list."""
+
+    if len(region) <= 5:
+        return 0
+    try:
+        return int(region[5])
+    except (TypeError, ValueError):
+        return 0
+
+
+def _filename_at(names, index: int) -> str | None:
+    """The function filename `index` names, when that slot is a real path."""
+
+    if isinstance(names, list) and 0 <= index < len(names):
+        name = names[index]
+        if isinstance(name, str) and name:
+            return name
+    return None
+
+
+def _unit_filenames(unit: dict) -> list:
+    """Unit file names in file-id order. A hole stays None so later ids do not slide."""
+
+    names = []
+    for file in unit.get("files") or []:
+        name = None
+        if isinstance(file, dict):
+            candidate = file.get("filename")
+            if isinstance(candidate, str):
+                name = candidate
+        names.append(name)
+    return names
+
+
+def _region_names(function: dict, unit_names: list) -> list:
+    """Function filenames when the export wrote them, otherwise the unit file list."""
+
+    names = function.get("filenames")
+    if isinstance(names, list) and names:
+        return names
+    return unit_names
+
+
+def _add_function_region(found: dict[str, list[tuple[int, int, int]]], names, region) -> None:
+    parsed = _code_region(region)
+    if parsed is None or not isinstance(region, list):
+        return
+    name = _filename_at(names, _region_file(region))
+    if name is not None:
+        found.setdefault(name, []).append(parsed)
+
+
+def _llvm_function_regions(unit: dict) -> dict[str, list[tuple[int, int, int]]]:
+    found: dict[str, list[tuple[int, int, int]]] = {}
+    unit_names = _unit_filenames(unit)
+    for function in unit.get("functions") or []:
+        if not isinstance(function, dict):
+            continue
+        names = _region_names(function, unit_names)
+        for region in function.get("regions") or []:
+            _add_function_region(found, names, region)
+    return found
+
+
+def _llvm_unit(found: dict[str, SwiftFile], unit: dict) -> None:
+    regions = _llvm_function_regions(unit)
+    seen: set[str] = set()
+    for file in unit.get("files") or []:
+        if not isinstance(file, dict):
+            continue
+        name = file.get("filename")
+        if not isinstance(name, str) or not name:
+            continue
+        seen.add(name)
+        chosen = regions.get(name) or _regions_of(file.get("segments"), _segment_region)
+        found.setdefault(name, SwiftFile()).regions.extend(chosen)
+    for name, parsed in regions.items():
+        if name not in seen:
+            found.setdefault(name, SwiftFile()).regions.extend(parsed)
+
+
+def _llvm_files(data: dict) -> dict[str, SwiftFile]:
+    found: dict[str, SwiftFile] = {}
+    for unit in data.get("data") or []:
+        if isinstance(unit, dict):
+            _llvm_unit(found, unit)
+    return found
+
+
+def _summary(function) -> tuple[int, int, int] | None:
+    if not isinstance(function, dict):
+        return None
+    if "lineNumber" not in function or "executableLines" not in function:
+        return None
+    try:
+        return (
+            int(function["lineNumber"]),
+            int(function.get("coveredLines") or 0),
+            int(function["executableLines"]),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _summaries(functions) -> list[tuple[int, int, int]]:
+    found = []
+    if not isinstance(functions, list):
+        return found
+    for function in functions:
+        parsed = _summary(function)
+        if parsed is not None:
+            found.append(parsed)
+    return found
+
+
+def _xccov_file(found: dict[str, SwiftFile], file: dict) -> None:
+    path = file.get("path") or file.get("name")
+    if not isinstance(path, str) or not path:
+        return
+    record = found.setdefault(path, SwiftFile())
+    record.summaries.extend(_summaries(file.get("functions")))
+
+
+def _xccov_targets(data) -> list[dict]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if not isinstance(data, dict):
+        return []
+    targets = data.get("targets")
+    if isinstance(targets, list):
+        return [item for item in targets if isinstance(item, dict)]
+    if isinstance(data.get("files"), list):
+        return [data]
+    return []
+
+
+def _xccov_files(data) -> dict[str, SwiftFile]:
+    found: dict[str, SwiftFile] = {}
+    for target in _xccov_targets(data):
+        for file in target.get("files") or []:
+            if isinstance(file, dict):
+                _xccov_file(found, file)
+    return found
+
+
+def parse_swift_coverage(text: str) -> dict[str, SwiftFile]:
+    """llvm-cov JSON export, or `xcrun xccov view --report --json`."""
+
+    data = json.loads(text)
+    if _is_llvm(data):
+        return _llvm_files(data)
+    return _xccov_files(data)
+
+
+def _contains_line(region: tuple[int, int, int], line: int) -> bool:
+    start, end, _count = region
+    return start <= line <= end
+
+
+def _region_rank(region: tuple[int, int, int]) -> tuple[int, int]:
+    """Smaller span first. The same span keeps the region that starts later."""
+
+    start, end, _count = region
+    return (end - start, -start)
+
+
+def _innermost_region(regions, line: int) -> tuple[int, int, int] | None:
+    containing = [region for region in regions if _contains_line(region, line)]
+    if not containing:
+        return None
+    return min(containing, key=_region_rank)
+
+
+def _covered_regions(regions, start: int, end: int) -> tuple[int, int]:
+    """Each region counts once, and only when its start line lies in the function."""
+
+    total = 0
+    covered = 0
+    for region_start, _region_end, count in regions:
+        if region_start < start or region_start > end:
+            continue
+        total += 1
+        if count > 0:
+            covered += 1
+    return covered, total
+
+
+def _region_percent(regions, start: int, end: int) -> float:
+    covered, total = _covered_regions(regions, start, end)
+    if total == 0:
+        return 0.0
+    return coverage_percent(covered, total)
+
+
+def _summary_percent(summaries, start: int, end: int) -> float:
+    inside = [item for item in summaries if start <= item[0] <= end]
+    if not inside:
+        return 0.0
+    chosen = min(inside, key=lambda item: item[0])
+    return coverage_percent(chosen[1], chosen[2])
+
+
+def _java_percent(bundle, function: Function) -> float | None:
+    names = []
+    if function.jacoco_class:
+        names.append(function.jacoco_class)
+    if function.namespace not in names:
+        names.append(function.namespace)
+    return _jacoco_from_index(bundle.jacoco or {}, names, function.name, function.start_line)
+
+
+def _go_file_percent(bundle, function: Function) -> float | None:
+    segments = bundle._go_segments(function.path)
+    return _segments_percent(segments, function.start_line, function.end_line)
+
+
+def _named_percent(bundle, function: Function) -> float | None:
+    if function.language == "java":
+        return _java_percent(bundle, function)
+    if function.language == "go":
+        return _go_file_percent(bundle, function)
+    if function.language == "haskell":
+        return _haskell_percent(bundle, function)
+    if function.language == "d":
+        return _d_percent(bundle, function)
+    return _swift_percent(bundle, function)
+
+
+def _file_percent(bundle, function: Function) -> float | None:
+    html = bundle._html_lines(function.path)
+    if html is not None:
+        return percent_for_range(html, function.start_line, function.end_line)
+    record = bundle._lcov_lines(function.path)
+    if record is None:
+        return None
+    branched = branch_percent(record, function.start_line, function.end_line)
+    if branched is not None:
+        return branched
+    return percent_for_range(record, function.start_line, function.end_line)
+
+
+def _swift_percent(bundle, function: Function) -> float | None:
+    record = _lookup(bundle.swift, function.path, bundle.source_parts)
+    if record is None:
+        return None
+    if record.regions:
+        return _region_percent(record.regions, function.start_line, function.end_line)
+    return _summary_percent(record.summaries, function.start_line, function.end_line)
+
+
+def _haskell_percent(bundle, function: Function) -> float | None:
+    record = _lookup(bundle.hpc_html, function.path, bundle.source_parts)
+    if record is None:
+        record = _haskell_module_lookup(bundle.hpc_html, function)
+    if record is None:
+        return None
+    return percent_for_range(record, function.start_line, function.end_line)
+
+
+def _d_percent(bundle, function: Function) -> float | None:
+    record = _lookup(bundle.d_coverage, function.path, bundle.source_parts)
+    if record is None:
+        return None
+    return percent_for_range(record, function.start_line, function.end_line)
 
 
 @dataclass
@@ -443,6 +808,10 @@ def _method_line(method) -> int:
         return 0
 
 
+def _counter_value(counter, name: str) -> int:
+    return int(counter.get(name) or "0")
+
+
 def _record_jacoco_method(found: dict[str, list[JacocoMethod]], class_name: str, method) -> None:
     if method.tag != "method":
         return
@@ -452,8 +821,8 @@ def _record_jacoco_method(found: dict[str, list[JacocoMethod]], class_name: str,
     key = f"{class_name}#{method.get('name', '')}"
     found.setdefault(key, []).append(
         JacocoMethod(
-            missed=int(counter.get("missed") or "0"),
-            covered=int(counter.get("covered") or "0"),
+            missed=_counter_value(counter, "missed"),
+            covered=_counter_value(counter, "covered"),
             line=_method_line(method),
         )
     )
@@ -480,7 +849,9 @@ class CoverageBundle:
     form_html: dict[str, dict[int, tuple[int, int]]] = field(default_factory=dict)
     hpc_html: dict[str, dict[int, tuple[int, int]]] = field(default_factory=dict)
     d_coverage: dict[str, dict[int, tuple[int, int]]] = field(default_factory=dict)
+    swift: dict[str, SwiftFile] = field(default_factory=dict)
     source_parts: list[tuple[str, ...]] = field(default_factory=list)
+    root: Path | None = None
 
     def bind_sources(self, paths: list[str]) -> None:
         """Remember project files so a short path cannot take a longer file's report."""
@@ -496,66 +867,20 @@ class CoverageBundle:
         self.source_parts = found
 
     def percent_for(self, function: Function) -> float | None:
-        handled, percent = self._language_percent(function)
-        if handled:
-            return percent
-        html = self._html_lines(function.path)
-        if html is not None:
-            return percent_for_range(html, function.start_line, function.end_line)
-        record = self._lcov_lines(function.path)
-        if record is None:
+        if function.language in {"java", "go", "haskell", "d", "swift"}:
+            return _named_percent(self, function)
+        return _file_percent(self, function)
+
+    def _go_segments(self, path: str) -> list[tuple[int, int, int, int]] | None:
+        """Profile segments for one Go file: by import path, else by the longest path suffix."""
+
+        if self.go_profile is None:
             return None
-        branched = branch_percent(record, function.start_line, function.end_line)
-        if branched is not None:
-            return branched
-        return percent_for_range(record, function.start_line, function.end_line)
-
-    def _language_percent(self, function: Function) -> tuple[bool, float | None]:
-        readers = {
-            "java": self._java_percent,
-            "go": self._go_percent,
-            "haskell": self._haskell_percent,
-            "d": self._d_percent,
-        }
-        reader = readers.get(function.language)
-        if reader is None:
-            return False, None
-        percent = reader(function)
-        always_handled = function.language in {"java", "go"}
-        return always_handled or percent is not None, percent
-
-    def _java_percent(self, function: Function) -> float | None:
-        names = []
-        if function.jacoco_class:
-            names.append(function.jacoco_class)
-        if function.namespace not in names:
-            names.append(function.namespace)
-        return _jacoco_from_index(
-            self.jacoco or {}, names, function.name, function.start_line
-        )
-
-    def _go_percent(self, function: Function) -> float | None:
-        return go_percent(
-            self.go_profile,
-            function.path,
-            function.start_line,
-            function.end_line,
-            self.source_parts,
-        )
-
-    def _haskell_percent(self, function: Function) -> float | None:
-        hpc = _lookup(self.hpc_html, function.path, self.source_parts)
-        if hpc is None:
-            hpc = _haskell_module_lookup(self.hpc_html, function)
-        if hpc is None:
-            return None
-        return percent_for_range(hpc, function.start_line, function.end_line)
-
-    def _d_percent(self, function: Function) -> float | None:
-        listing = _lookup(self.d_coverage, function.path, self.source_parts)
-        if listing is None:
-            return None
-        return percent_for_range(listing, function.start_line, function.end_line)
+        if self.root is not None:
+            name = go_import_name((self.root / path).resolve(), self.root)
+            if name in self.go_profile:
+                return self.go_profile[name]
+        return _profile_segments(self.go_profile, path, self.source_parts)
 
     def _html_lines(self, path: str) -> dict[int, tuple[int, int]] | None:
         return _lookup(self.form_html, path, self.source_parts)
@@ -657,14 +982,17 @@ def _merge_lcov(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
     return merged
 
 
-def _merge_go(root: Path) -> dict[str, list[tuple[int, int, int, int]]]:
-    paths = [
-        root / "target" / "coverage" / "coverage.out",
-        root / "target" / "coverage" / "go" / "coverage.out",
-        root / "coverage.out",
-    ]
+def _go_report_paths(root: Path) -> list[Path]:
+    paths = [root / "target" / "coverage" / "coverage.out"]
+    paths.append(root / "target" / "coverage" / "go" / "coverage.out")
+    paths.append(root / "coverage.out")
     paths.extend(root.glob("*/target/coverage/go/coverage.out"))
     paths.extend(root.glob("*/*/target/coverage/go/coverage.out"))
+    return paths
+
+
+def _merge_go(root: Path) -> dict[str, list[tuple[int, int, int, int]]]:
+    paths = _go_report_paths(root)
     merged: dict[str, list[tuple[int, int, int, int]]] = {}
     for text in _merge_texts(paths):
         for key, segments in parse_go_profile(text).items():
@@ -746,6 +1074,27 @@ def _merge_d_coverage(root: Path) -> dict[str, dict[int, tuple[int, int]]]:
     return found
 
 
+def _merge_swift_text(merged: dict[str, SwiftFile], text: str) -> None:
+    try:
+        parsed = parse_swift_coverage(text)
+    except json.JSONDecodeError:
+        return
+    for key, record in parsed.items():
+        current = merged.setdefault(key, SwiftFile())
+        current.regions.extend(record.regions)
+        current.summaries.extend(record.summaries)
+
+
+def _merge_swift(root: Path) -> dict[str, SwiftFile]:
+    coverage = root / "target" / "coverage" / "swift"
+    if not coverage.is_dir():
+        return {}
+    merged: dict[str, SwiftFile] = {}
+    for text in _merge_texts(sorted(coverage.rglob("*.json"))):
+        _merge_swift_text(merged, text)
+    return merged
+
+
 def load_bundle(root: Path) -> CoverageBundle:
     go_profile = _merge_go(root)
     jacoco = _merge_jacoco(root)
@@ -756,4 +1105,6 @@ def load_bundle(root: Path) -> CoverageBundle:
         form_html=_merge_forms(root),
         hpc_html=_merge_hpc(root),
         d_coverage=_merge_d_coverage(root),
+        swift=_merge_swift(root),
+        root=root,
     )
