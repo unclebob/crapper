@@ -6,10 +6,10 @@ from pathlib import Path
 
 @lru_cache(maxsize=None)
 def parser_for(language: str):
-    from tree_sitter_language_pack import download, get_parser
+    from tree_sitter import Parser
+    from tree_sitter_language_pack import get_language
 
-    download([language])
-    return get_parser(language)
+    return Parser(get_language(language))
 
 
 def parse(source: str, language: str):
