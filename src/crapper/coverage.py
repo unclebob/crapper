@@ -242,8 +242,32 @@ def _add_branch(record: FileCoverage, line: int, taken: str) -> None:
 
 
 def _store_lcov(out: dict[str, FileCoverage], current_file: str | None, current: FileCoverage) -> None:
-    if current_file is not None:
+    if current_file is None:
+        return
+    existing = out.get(current_file)
+    if existing is None:
         out[current_file] = current
+        return
+    # The same source file legitimately appears in several LCOV sections —
+    # llvm-cov emits one per object file, and a library compiled into a
+    # dozen test binaries is a dozen objects. Overwriting keeps whichever
+    # section came last and discards real hits; a line is covered when any
+    # object's execution hit it, so the sections merge as a union.
+    for line, (covered, total) in current.items():
+        if line in existing:
+            prior_covered, prior_total = existing[line]
+            existing[line] = (min(prior_covered + covered, 1), max(prior_total, total))
+        else:
+            existing[line] = (covered, total)
+    for line, branch in current.branches.items():
+        if line in existing.branches:
+            prior_covered, prior_total = existing.branches[line]
+            existing.branches[line] = (
+                min(prior_covered + branch[0], prior_total),
+                max(prior_total, branch[1]),
+            )
+        else:
+            existing.branches[line] = branch
 
 
 def _read_lcov_line(current: FileCoverage, line: str) -> None:
