@@ -1,6 +1,6 @@
 # crapper
 
-CRAP scores for Clojure, Java, Go, TypeScript, Rust, Python, and Swift. One run detects the language of each source file, applies that language's complexity and coverage rules, and writes the snapshot [uml-viewer](https://github.com/unclebob/uml-viewer) already reads.
+CRAP scores for Clojure, Java, Go, TypeScript, Rust, Python, Swift, and R. One run detects the language of each source file, applies that language's complexity and coverage rules, and writes the snapshot [uml-viewer](https://github.com/unclebob/uml-viewer) already reads.
 
 The formula is the one from [crap4clj](https://github.com/unclebob/crap4clj), [crap4java](https://github.com/unclebob/crap4java), and [crap4go](https://github.com/unclebob/crap4go):
 
@@ -16,7 +16,7 @@ CRAP = CC² × (1 − coverage)³ + CC
 ./crapper
 ```
 
-The first run creates `.venv` and installs the tool. From a project root it walks the tree, skips `test`, `spec`, `vendor`, `node_modules`, and `target`, and writes two results:
+The first run creates `.venv` and installs the tool. From a project root it walks the tree, skips `test`, `spec`, `vendor`, `node_modules`, `renv`, and `target`, and writes two results:
 
 - a table on stdout, worst score first
 - `.metrics/crap.edn`, replaced on every successful analysis
@@ -53,6 +53,7 @@ uml-viewer groups entries by `:namespace` and joins each operation on `:name`. `
 | Rust | `crate::module`, or `crate::module::Type` | the function or method name |
 | Python | the dotted module path, or `module.Class` | the function or method name |
 | Swift | the module, or `Module.Type` | the function, method, initializer, subscript, or property |
+| R | `package.file`, or `package.file.Class` | the function or method name |
 
 Rename or move is a new entry. There is no identity matching across runs.
 
@@ -76,6 +77,12 @@ Entries are top-level functions, methods on classes, structs, enums, actors, ext
 
 The namespace is the module, or `Module.Type` for a member (`Module.Outer.Inner` for a nested type, `Module.Array` for an extension). The module is the SwiftPM target whose path contains the file, otherwise the directory under `Sources/`, otherwise the nearest `.xcworkspace`, or an `.xcodeproj` when that directory has no workspace, otherwise the dotted directory path with `src/` removed. uml-viewer groups on that namespace and joins `:name`. mutator uses the same function list, including each entry's byte span, so a nested closure's mutations belong to the enclosing function.
 
+R counts `if`, `for`, `while`, `repeat`, each `switch` alternative that has a value, each condition handler of `tryCatch`, `withCallingHandlers`, and `try_fetch`, `&&`, `||`, and `%||%` (R's `??`). `ifelse()`, `&`, and `|` work on whole vectors and are not decisions, and neither is `finally`. In `switch(x, a = , b = 1, 2)` the empty `a` shares `b`'s branch, so there are two.
+
+An R entry is a function stored under a name outside any other function. `f <- function(x) ...` is `f`, whichever assignment operator it uses, and an S3 method is `print.box`. A named element of a list is `handlers$yes`. The `public`, `private`, and `active` functions of an `R6Class`, the `methods` of a `setRefClass`, `setMethod`, `setReplaceMethod`, and S7's `method(generic, class) <- function` belong to the class; a method with several classes in its signature belongs to the first. A nested function stays inside the enclosing function. A function that is only an argument, such as the one in `memoise(function(x) ...)`, `assign("f", function(x) ...)`, or a top-level `lapply`, is not an entry.
+
+The R namespace starts with the `Package` of the nearest `DESCRIPTION`, followed by the file's dotted path without `R/`: `R/search.R` in package `demo` is `demo.search`. Without a package it is the dotted path alone. `renv`, `packrat`, `test-*.R`, and `test_*.R` are skipped.
+
 ## Coverage commands
 
 By default a run deletes the previous report for each language it is about to measure and regenerates it:
@@ -89,12 +96,23 @@ By default a run deletes the previous report for each language it is about to me
 | Rust | `cargo llvm-cov` or `cargo tarpaulin`, per Cargo package | `target/coverage/rust/lcov.info` |
 | Python | `coverage run` with pytest or unittest, then `coverage lcov` | `target/coverage/python/lcov.info` |
 | Swift | `swift test --enable-code-coverage`, then `llvm-cov export` (JSON by default); or `xcodebuild test -enableCodeCoverage YES` and `xcrun xccov view --report --json` | `target/coverage/swift/**/*.json` |
+| R | `covr::package_coverage()`, then `covr::lcov()`, in each package with a `DESCRIPTION` | `target/coverage/r/lcov.info` |
 
 A missing tool or a failed test run scores that language at 0% and still writes the snapshot. Pass `--coverage-command` to replace those defaults with one command of your own. `--no-coverage` is the run that leaves coverage and CRAP as N/A.
 
 Swift coverage is region coverage. llvm-cov code regions count; branch, gap, skipped, and expansion regions do not. A report with no function regions uses segments that carry a count. An xccov report joins a function on `lineNumber` and uses `coveredLines` / `executableLines`. A path in the report may be absolute; the file is matched by suffix, as the other languages are.
 
 Each llvm-cov region is `(start_line, end_line, count)` on `SwiftFile.regions`. `SwiftFile.line_covered(line)` is true when the innermost region containing that line has a count greater than zero. A nested region with count zero leaves its lines uncovered, and a line in no region is uncovered. A segment is one line, so its start and end are the same. CRAP still counts each region once, and only when its start line lies in the function. An xccov summary stays `(line, covered, executable)` and is not a region, so `line_covered` does not read it.
+
+R coverage needs `Rscript` on the path and covr 4.1.0 or later, the first release with `lcov()`, in a library the project can load. crapper does not install covr, because in an renv project that would change the project's library. A failing test is reported and the lines that ran still count. R code that is not in a package has no standard test run, so it is skipped; use `--coverage-command`, or put an LCOV report at `target/coverage/r/lcov.info`. To produce a package's report on another machine, run this in the package and then pass `--use-existing-coverage`:
+
+```r
+dir.create("target/coverage/r", recursive = TRUE)
+options(covr.full_traversal = TRUE, covr.branch_coverage = TRUE)
+covr::lcov(covr::package_coverage(allow_failures = TRUE), "target/coverage/r/lcov.info")
+```
+
+`covr.full_traversal` traces functions kept in a list, such as `handlers$yes`. Without it covr leaves them out and they score 0%. `covr.branch_coverage` records which sides of each `if` and `switch` ran. A function with such branches is scored on them, and any other function on its lines. Without it a tested one-line `if (x) 1 else 2` scores 0% until both sides run, because covr counts a line only when all of it ran.
 
 ## Swift coverage on a Mac
 

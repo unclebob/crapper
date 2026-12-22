@@ -7,6 +7,7 @@ tool, or a failed run, scores its functions at 0%.
 from __future__ import annotations
 
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -75,7 +76,7 @@ def _remove_file(path: Path) -> None:
         path.unlink()
 
 
-_COVERAGE_DIRS = {"typescript", "rust", "go", "python"}
+_COVERAGE_DIRS = {"typescript", "rust", "go", "python", "r"}
 
 
 def _outside_language_dirs(coverage: Path, path: Path) -> bool:
@@ -869,6 +870,77 @@ def _cover_swift(root: Path, files: list[Path]) -> None:
         _cover_xcode(root, project)
 
 
+_R_PACKAGE = re.compile(r"(?m)^Package:[ \t]*(\S+)")
+# Reads the installed covr: 0 when it can write LCOV and survive a failing test.
+_COVR_CHECK = (
+    "quit(status = !requireNamespace('covr', quietly = TRUE)"
+    " || utils::packageVersion('covr') < '4.1.0')"
+)
+# full_traversal also traces functions kept in a list, which covr otherwise omits.
+# covr counts a line only when every expression on it ran, so `if (x) 1 else 2` is
+# 0% until both sides run. branch_coverage records each side.
+_COVR_RUN = (
+    "options(covr.full_traversal = TRUE, covr.branch_coverage = TRUE); "
+    "covr::lcov(covr::package_coverage(relative_path = FALSE, "
+    "allow_failures = TRUE, quiet = FALSE), commandArgs(TRUE)[[1L]])"
+)
+
+
+def r_package_name(directory: Path) -> str | None:
+    """The `Package:` field of a DESCRIPTION. A project can have the file without it."""
+
+    description = directory / "DESCRIPTION"
+    if not description.is_file():
+        return None
+    found = _R_PACKAGE.search(description.read_text(encoding="utf-8", errors="replace"))
+    if found is None:
+        return None
+    return found.group(1)
+
+
+def r_packages(root: Path, files: list[Path]) -> list[Path]:
+    root = root.resolve()
+    found: set[Path] = set()
+    for file in files:
+        if language_of(file) != "r":
+            continue
+        package = nearest_marker(Path(file), "DESCRIPTION", root)
+        if package is not None and r_package_name(package) is not None:
+            found.add(package.resolve())
+    return sorted(found)
+
+
+def r_coverage_command(report: Path) -> list[str]:
+    return ["Rscript", "-e", _COVR_RUN, str(report)]
+
+
+def _cover_r_package(root: Path, package: Path) -> None:
+    report = _coverage_report(root, package, "r")
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.unlink(missing_ok=True)
+    if run_shell(["Rscript", "-e", _COVR_CHECK], package) != 0:
+        _warn(
+            f"R cannot load covr 4.1.0 or later in {package}. Install it with "
+            "install.packages('covr'). R coverage will score 0%."
+        )
+        return
+    code = run_shell(r_coverage_command(report), package)
+    if code != 0:
+        _warn(f"R coverage exited {code} in {package}. R coverage will score 0%.")
+
+
+def _cover_r(root: Path, files: list[Path]) -> None:
+    packages = r_packages(root, files)
+    if not packages:
+        _warn("No R package DESCRIPTION; skipping R coverage.")
+        return
+    if shutil.which("Rscript") is None:
+        _warn("Rscript is not on the path. R coverage will score 0%.")
+        return
+    for package in packages:
+        _cover_r_package(root, package)
+
+
 def _cover_clojure_files(root: Path, _files: list[Path]) -> None:
     _cover_clojure(root)
 
@@ -898,12 +970,13 @@ _COVERERS = {
     "python": _cover_python,
     "rust": _cover_rust,
     "swift": _cover_swift,
+    "r": _cover_r,
 }
 
 
 def _cover_present(root: Path, files: list[Path]) -> None:
     languages = _languages_in(files)
-    for language in ("clojure", "java", "go", "typescript", "python", "rust", "swift"):
+    for language in ("clojure", "java", "go", "typescript", "python", "rust", "swift", "r"):
         if language in languages:
             _COVERERS[language](root, files)
 
