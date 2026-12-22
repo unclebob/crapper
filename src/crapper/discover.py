@@ -94,19 +94,17 @@ def _swift_test(file_path: Path) -> bool:
 
 
 def _r_test(file_path: Path) -> bool:
-    """testthat runs `test-name.R` and `test_name.R`."""
+    """testthat runs `test-name.R` and `test_name.R`. A package's `R/` holds no tests."""
 
-    return language_of(file_path) == "r" and file_path.name.startswith(R_TEST_PREFIXES)
+    if language_of(file_path) != "r" or file_path.parent.name == "R":
+        return False
+    return file_path.name.startswith(R_TEST_PREFIXES)
 
 
 def is_test_file(path: str | Path) -> bool:
     file_path = Path(path)
     name = file_path.name
-    if name.endswith(GO_TEST_SUFFIX):
-        return True
-    if name.endswith(CLOJURE_TEST_SUFFIXES):
-        return True
-    if name.endswith(JS_TEST_SUFFIXES):
+    if name.endswith((GO_TEST_SUFFIX, *CLOJURE_TEST_SUFFIXES, *JS_TEST_SUFFIXES)):
         return True
     if name == "conftest.py":
         return True

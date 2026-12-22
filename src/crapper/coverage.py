@@ -2,7 +2,8 @@
 
 Clojure prefers Cloverage's per-line form counts, then LCOV. Java uses JaCoCo
 instruction counters. Go uses statement profiles. LCOV scores a function by
-its BRDA branch records when it has any, and by line hits otherwise.
+its BRDA branch records when it has any, and by line hits otherwise. R uses
+both: branches on the lines that have them, and line hits on the rest.
 `percent_for` returns None when the file is absent; analysis turns that into 0%.
 """
 
@@ -294,6 +295,17 @@ def branch_percent(record, start: int, end: int) -> float | None:
     if total == 0:
         return None
     return coverage_percent(covered, total)
+
+
+def line_or_branch_percent(record: FileCoverage, start: int, end: int) -> float | None:
+    """A line counts its branches when it has any, and itself otherwise.
+
+    covr covers a line only when every expression on it ran, so lines alone
+    give a tested `if (x) 1 else 2` 0%. Branches alone give 0% to a function
+    that ran when its only `if` is in a callback that did not.
+    """
+
+    return percent_for_range({**record, **record.branches}, start, end)
 
 
 def parse_go_profile(text: str) -> dict[str, list[tuple[int, int, int, int]]]:
@@ -680,6 +692,8 @@ def _file_percent(bundle, function: Function) -> float | None:
     record = bundle._lcov_lines(function.path)
     if record is None:
         return None
+    if function.language == "r":
+        return line_or_branch_percent(record, function.start_line, function.end_line)
     branched = branch_percent(record, function.start_line, function.end_line)
     if branched is not None:
         return branched

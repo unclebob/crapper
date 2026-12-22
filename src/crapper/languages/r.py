@@ -3,13 +3,14 @@
 Decision points are `if`, `for`, `while`, `repeat`, each `switch` alternative
 that has a value, each `tryCatch` handler, `&&` / `||`, and `%||%`. The
 vectorized `ifelse()`, `&`, and `|` compute on whole vectors and are not
-decisions.
+decisions. An operator called as a function, `` `||`(x, y) ``, is the operator.
 
 A function stored under a name outside any other function is an entry:
-`f <- function`, a named element of a `list(...)`, an R6 or reference class
-method, `setMethod`, and S7's `method(generic, class) <- function`. Every other
-function stays inside the one that encloses it. The namespace is the package
-and the file (`pkg.file`), or `pkg.file.Class` for a method.
+`f <- function`, a named element of a `list(...)`, an R6, reference class, or
+ggproto method, and the functions given to `setMethod`, `setAs`, `setValidity`,
+`setClass`, S7's `new_class`, and `method(generic, class) <- function`. Every
+other function stays inside the one that encloses it. The namespace is the
+package and the file (`pkg.file`), or `pkg.file.Class` for a method.
 """
 
 import re
@@ -29,6 +30,7 @@ from crapper.runners import r_package_name
 
 _DECISIONS = {"if_statement", "for_statement", "while_statement", "repeat_statement"}
 _LOGIC = {"&&", "||", "%||%"}
+_CALLED_DECISIONS = {"if", "for", "while", "repeat", *_LOGIC}
 _HANDLER_CALLS = {"tryCatch", "withCallingHandlers", "try_fetch"}
 _NOT_HANDLERS = {"expr", "finally"}
 
@@ -36,12 +38,18 @@ _ASSIGN_LEFT = {"<-", "<<-", "="}
 _ASSIGN_RIGHT = {"->", "->>"}
 _TARGETS = {"identifier", "string", "extract_operator", "subset", "subset2"}
 
-# Formals of each class generator, class name first, and the ones holding methods.
+# Formals of each class generator, class name first, and the ones listing functions.
 _GENERATORS = {
     "R6Class": (("classname", "public", "private", "active"), {"public", "private", "active"}),
-    "setRefClass": (("Class", "fields", "contains", "methods"), {"methods"}),
+    "setRefClass": (("Class", "fields", "contains", "methods"), {"fields", "methods"}),
 }
-_S4_DEFINITIONS = {"setMethod": "", "setReplaceMethod": "<-"}
+# Calls that take a class's functions directly: the formal naming the class, and
+# the arguments that are its functions. None is every named argument.
+_CLASS_CALLS = {
+    "ggproto": ("_class", None),
+    "setClass": ("Class", {"validity"}),
+    "new_class": ("name", {"constructor", "validator"}),
+}
 
 
 def _package_file(file: Path) -> tuple[str, str] | None:
@@ -84,6 +92,8 @@ def _name_text(node) -> str:
 
 
 def _call_name(node) -> str | None:
+    """The function a call names. Unfinished code can hold arguments outside any call."""
+
     if node is None or node.type != "call":
         return None
     return _name_text(node.child_by_field_name("function"))
@@ -102,14 +112,17 @@ def _argument_name(argument) -> str | None:
     return _name_text(name)
 
 
+def _arguments(call) -> list:
+    arguments = call.child_by_field_name("arguments").children
+    return [child for child in arguments if child.type == "argument"]
+
+
 def _matched(call, formals: tuple[str, ...]) -> dict:
     """Argument values by formal: named ones first, then the rest in order, as R does."""
 
     named = {}
     positional = []
-    for argument in call.child_by_field_name("arguments").children:
-        if argument.type != "argument":
-            continue
+    for argument in _arguments(call):
         name = _argument_name(argument)
         value = argument.child_by_field_name("value")
         if name is None:
@@ -146,6 +159,8 @@ def _is_decision(node) -> bool:
         return _is_branch_argument(node)
     if node.type == "binary_operator":
         return _text(node.child_by_field_name("operator")) in _LOGIC
+    if node.type == "call":
+        return _call_name(node) in _CALLED_DECISIONS
     return node.type in _DECISIONS
 
 
@@ -154,10 +169,11 @@ def _skip(_node) -> bool:
 
 
 def _first_class(node) -> str | None:
-    """The first class of `"A"`, `A`, `signature("A", "B")`, or `list(A, B)`."""
+    """The first class of `"A"`, `A`, `signature("A", "B")`, `c(x = "A")`, or `list(A, B)`."""
 
     while node is not None and node.type == "call":
-        node = _matched(node, ("first",)).get("first")
+        arguments = _arguments(node)
+        node = arguments[0].child_by_field_name("value") if arguments else None
     if node is None:
         return None
     return _name_text(node)
@@ -193,25 +209,61 @@ def _s4_method(call, value) -> tuple[str, str | None] | None:
     found = _matched(call, ("f", "signature", "definition"))
     if found.get("definition") != value or "f" not in found:
         return None
-    name = _name_text(found["f"]) + _S4_DEFINITIONS[_call_name(call)]
-    return name, _first_class(found.get("signature"))
+    return _name_text(found["f"]), _first_class(found.get("signature"))
+
+
+def _s4_replacement(call, value) -> tuple[str, str | None] | None:
+    found = _s4_method(call, value)
+    if found is None:
+        return None
+    return f"{found[0]}<-", found[1]
+
+
+def _s4_coercion(call, value) -> tuple[str, str | None] | None:
+    """`setAs(from, to, def, replace)` is `as(to)`, and `as(to)<-`, of the class `from`."""
+
+    found = _matched(call, ("from", "to", "def", "replace"))
+    name = f"as({_first_class(found.get('to'))})"
+    if found.get("replace") == value:
+        name += "<-"
+    return name, _first_class(found.get("from"))
+
+
+def _s4_validity(call, value) -> tuple[str, str | None] | None:
+    return "validity", _first_class(_matched(call, ("Class", "method")).get("Class"))
+
+
+_DEFINITIONS = {
+    "setMethod": _s4_method,
+    "setReplaceMethod": _s4_replacement,
+    "setAs": _s4_coercion,
+    "setValidity": _s4_validity,
+}
+
+
+def _class_name(call, given) -> str | None:
+    """The class a generator call names in a string, or the name it is stored under."""
+
+    if given is not None and given.type == "string":
+        return _name_text(given)
+    stored = _stored_as(call)
+    return None if stored is None else stored[0]
 
 
 def _generator_class(members) -> tuple[bool, str | None]:
     """Whether a `list(...)` holds a class's methods, and the name of that class."""
 
-    if members.parent is None or members.parent.type != "argument":
+    if members.parent.type != "argument":
         return False, None
     generator = _call_of(members.parent)
-    formals, holders = _GENERATORS.get(_call_name(generator), ((), set()))
-    found = _matched(generator, formals) if formals else {}
+    called = _call_name(generator)
+    if called not in _GENERATORS:
+        return False, None
+    formals, holders = _GENERATORS[called]
+    found = _matched(generator, formals)
     if not any(found.get(holder) == members for holder in holders):
         return False, None
-    class_name = found.get(formals[0])
-    if class_name is not None and class_name.type == "string":
-        return True, _name_text(class_name)
-    stored = _stored_as(generator)
-    return True, None if stored is None else stored[0]
+    return True, _class_name(generator, found.get(formals[0]))
 
 
 def _element(argument) -> tuple[str, str | None] | None:
@@ -230,12 +282,56 @@ def _element(argument) -> tuple[str, str | None] | None:
     return f"{stored[0]}${name}", stored[1]
 
 
+def _class_function(argument) -> tuple[str, str | None] | None:
+    """`draw = function` in a `ggproto(...)`, or `validity = function` in a `setClass(...)`."""
+
+    call = _call_of(argument)
+    formal, functions = _CLASS_CALLS[_call_name(call)]
+    name = _argument_name(argument)
+    if not name or (functions is not None and name not in functions):
+        return None
+    return name, _class_name(call, _matched(call, (formal,)).get(formal))
+
+
+def _last_expression(braces):
+    return [child for child in braces.named_children if child.type != "comment"][-1]
+
+
+def _passes_on(parent, node) -> bool:
+    """Whether the value of `node` is also the value of the expression around it."""
+
+    if parent.type == "parenthesized_expression":
+        return True
+    if parent.type == "braced_expression":
+        return _last_expression(parent) == node
+    if parent.type == "if_statement":
+        return parent.child_by_field_name("condition") != node
+    return False
+
+
+def _whole_value(node):
+    """The outermost expression whose value is `node`.
+
+    `f <- local({ n <- 0; function() n })` and `f <- if (x) function() 1 else
+    function() 2` store their functions under `f`.
+    """
+
+    while node.parent is not None:
+        parent = node.parent
+        if parent.type == "argument" and _call_name(_call_of(parent)) == "local":
+            node = _call_of(parent)
+        elif _passes_on(parent, node):
+            node = parent
+        else:
+            break
+    return node
+
+
 def _stored_as(node) -> tuple[str, str | None] | None:
     """The name and class an expression is stored under, or None when it has no name."""
 
+    node = _whole_value(node)
     parent = node.parent
-    while parent is not None and parent.type == "parenthesized_expression":
-        node, parent = parent, parent.parent
     if parent is None:
         return None
     if parent.type == "binary_operator":
@@ -245,8 +341,10 @@ def _stored_as(node) -> tuple[str, str | None] | None:
     called = _call_name(_call_of(parent))
     if called == "list":
         return _element(parent)
-    if called in _S4_DEFINITIONS:
-        return _s4_method(_call_of(parent), node)
+    if called in _DEFINITIONS:
+        return _DEFINITIONS[called](_call_of(parent), node)
+    if called in _CLASS_CALLS:
+        return _class_function(parent)
     return None
 
 

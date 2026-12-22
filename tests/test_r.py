@@ -52,6 +52,7 @@ def _complexity(body: str) -> int:
         ("withCallingHandlers(x, message = identity)", 2),
         ("rlang::try_fetch(x, error = identity)", 2),
         ("other(x, error = identity)", 1),
+        ("`||`(x, `if`(y, 1, 2))", 3),
         ("x[a = 1]", 1),
         ("lapply(x, function(i) if (i) 1 else 2)", 2),
         ('"if (x && y)" # if (x) 1', 1),
@@ -95,6 +96,11 @@ unnamed <- list(function(x) x)
 use(list(a = function(x) x))
 use(options = list(a = function(x) x))
 total <- 1 + function(x) x
+if (function(x) x) 1
+rows <- { function(x) x; 1 }
+setGeneric("area", function(shape) standardGeneric("area"))
+Base <- ggproto("Base", NULL, function(x) x)
+setClass("Box", prototype = function(x) x)
 levels(x) <- function(x) x
 (function() 1)()
 "" <- function(x) x
@@ -133,7 +139,8 @@ Stored <- R6::R6Class("Box", public = list(
 Unnamed <- R6Class(public = list(go = function() 1))
 NullName <- R6Class(NULL, list(go = function() 1))
 R6Class(public = list(go = function() 1))
-Account <- setRefClass("Account", fields = list(total = "numeric"),
+R6Class("Odd", inherit = list(go = function() 1))
+Account <- setRefClass("Account", fields = list(total = "numeric", due = function(v) 0),
   methods = list(pay = function(x) x))
 """
     assert _found(source) == [
@@ -143,6 +150,7 @@ Account <- setRefClass("Account", fields = list(total = "numeric"),
         ("box.Unnamed", "go", 1),
         ("box.NullName", "go", 1),
         ("box", "go", 1),
+        ("box.Account", "due", 1),
         ("box.Account", "pay", 1),
     ]
 
@@ -156,6 +164,9 @@ setMethod(definition = function(object) 1, f = "show", signature = "Circle")
 setMethod("plain", definition = function(x) x)
 setMethod("bad", "Square", function(x) x, valueClass = function(x) x)
 setReplaceMethod("side", "Square", function(x, value) x)
+setReplaceMethod("none", "Square", valueClass = function(x) x)
+setMethod("!", c(x = "Circle"), function(x) x)
+setMethod("empty", signature(), function(x) x)
 method(area, Circle) <- function(x) x
 S7::method(base::print, list(Circle, Square)) <- function(x) x
 method() <- function(x) x
@@ -167,9 +178,70 @@ method() <- function(x) x
         ("box", "plain", 1),
         ("box.Square", "bad", 1),
         ("box.Square", "side<-", 1),
+        ("box.Circle", "!", 1),
+        ("box", "empty", 1),
         ("box.Circle", "area", 1),
         ("box.Circle", "print", 1),
     ]
+
+
+def test_ggproto_members_are_namespaced_by_their_class():
+    source = """
+Geom <- ggplot2::ggproto("GeomBase", NULL,
+  size = 1,
+  draw = function(self) if (self$size) 1,
+  tools = list(scale = function(x) x)
+)
+Stat <- ggproto(NULL, Geom, compute = function(x) x)
+"""
+    assert _found(source) == [
+        ("box.GeomBase", "draw", 2),
+        ("box.GeomBase", "tools$scale", 1),
+        ("box.Stat", "compute", 1),
+    ]
+
+
+def test_functions_of_a_class_definition_belong_to_the_class():
+    source = """
+setClass("Box", slots = c(n = "numeric"), validity = function(object) if (object@n) TRUE)
+setValidity("Lid", function(object) TRUE)
+setAs("Box", "Lid", function(from) from)
+setAs("Box", "Lid", def = NULL, replace = function(from, value) value)
+Shape <- S7::new_class("Shape",
+  constructor = function() 1, validator = function(self) NULL, other = function() 1)
+"""
+    assert _found(source) == [
+        ("box.Box", "validity", 2),
+        ("box.Lid", "validity", 1),
+        ("box.Box", "as(Lid)", 1),
+        ("box.Box", "as(Lid)<-", 1),
+        ("box.Shape", "constructor", 1),
+        ("box.Shape", "validator", 1),
+    ]
+
+
+def test_a_function_that_is_the_value_of_an_expression_has_its_name():
+    source = """
+next_id <- local({
+  n <- 0
+  step <- function() 1
+  function() n && step()
+  # the counter
+})
+pick <- if (ready) function() 1 else {
+  function() 2 || 3
+}
+"""
+    assert _found(source) == [
+        ("box", "step", 1),
+        ("box", "next_id", 2),
+        ("box", "pick", 1),
+        ("box", "pick", 2),
+    ]
+
+
+def test_unfinished_code_does_not_stop_the_reader():
+    assert _found("if(i=h(p,function(),i=function()f(w") == []
 
 
 def test_namespace_is_the_package_and_the_file(tmp_path):
@@ -197,8 +269,8 @@ def test_a_description_without_a_package_does_not_name_one(tmp_path):
 
 
 def test_discovery_skips_testthat_files_and_package_libraries(tmp_path):
-    kept = [_write(tmp_path, name, "x\n") for name in ("R/box.R", "R/old.r", "R/testing.R")]
-    for name in ("R/test-box.R", "R/test_box.R", "tests/testthat/helper.R"):
+    kept = [_write(tmp_path, name, "x\n") for name in ("R/box.R", "R/old.r", "R/test-server.R")]
+    for name in ("scripts/test-box.R", "test_box.R", "tests/testthat/helper.R"):
         _write(tmp_path, name, "x\n")
         assert is_test_file(name) is True
     _write(tmp_path, "renv/activate.R", "x\n")
@@ -221,6 +293,11 @@ BRDA:1,0,1,0
 DA:1,0
 DA:2,3
 DA:3,0
+BRDA:6,0,0,-
+BRDA:6,0,1,-
+DA:5,2
+DA:6,0
+DA:8,2
 end_of_record
 """
 
@@ -228,10 +305,11 @@ end_of_record
 def _covered_project(root: Path) -> list[Path]:
     _package(root)
     source = "size <- function(x) if (x) 1 else 2\nran <- function() 1\nmissed <- function() 1\n"
+    source += "later <- function(x) {\n  y <- x\n  z <- function() if (y) 1\n\n  z\n}\n"
     return [_write(root, "R/box.R", source)]
 
 
-def test_a_covr_report_scores_branches_and_then_lines(tmp_path, monkeypatch):
+def test_a_covr_report_scores_branches_and_the_other_lines(tmp_path, monkeypatch, capsys):
     files = _covered_project(tmp_path)
     commands = []
 
@@ -247,11 +325,13 @@ def test_a_covr_report_scores_branches_and_then_lines(tmp_path, monkeypatch):
 
     report = tmp_path.resolve() / "target" / "coverage" / "r" / "lcov.info"
     assert commands[1] == (r_coverage_command(report), tmp_path.resolve())
+    assert capsys.readouterr().err == ""
     entries = analyze_files(files, tmp_path, load_bundle(tmp_path))
     assert {entry.name: entry.coverage for entry in entries} == {
         "size": 50.0,
         "ran": 100.0,
         "missed": 0.0,
+        "later": 50.0,
     }
 
 
@@ -273,7 +353,7 @@ def test_each_r_package_is_measured_in_its_own_directory(tmp_path, monkeypatch):
     [
         (None, [], "Rscript is not on the path"),
         ("Rscript", [1], "R cannot load covr 4.1.0 or later"),
-        ("Rscript", [0, 3], "R coverage exited 3"),
+        ("Rscript", [0, 1], "R coverage exited 1"),
     ],
 )
 def test_r_coverage_that_cannot_run_is_reported(

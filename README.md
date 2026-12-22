@@ -77,11 +77,26 @@ Entries are top-level functions, methods on classes, structs, enums, actors, ext
 
 The namespace is the module, or `Module.Type` for a member (`Module.Outer.Inner` for a nested type, `Module.Array` for an extension). The module is the SwiftPM target whose path contains the file, otherwise the directory under `Sources/`, otherwise the nearest `.xcworkspace`, or an `.xcodeproj` when that directory has no workspace, otherwise the dotted directory path with `src/` removed. uml-viewer groups on that namespace and joins `:name`. mutator uses the same function list, including each entry's byte span, so a nested closure's mutations belong to the enclosing function.
 
-R counts `if`, `for`, `while`, `repeat`, each `switch` alternative that has a value, each condition handler of `tryCatch`, `withCallingHandlers`, and `try_fetch`, `&&`, `||`, and `%||%` (R's `??`). `ifelse()`, `&`, and `|` work on whole vectors and are not decisions, and neither is `finally`. In `switch(x, a = , b = 1, 2)` the empty `a` shares `b`'s branch, so there are two.
+R counts `if`, `for`, `while`, `repeat`, each `switch` alternative that has a value, each condition handler of `tryCatch`, `withCallingHandlers`, and `try_fetch`, `&&`, `||`, and `%||%` (R's `??`). `ifelse()`, `&`, and `|` work on whole vectors and are not decisions, and neither is `finally`. In `switch(x, a = , b = 1, 2)` the empty `a` shares `b`'s branch, so there are two. An operator called as a function, `` `||`(x, y) ``, counts as the operator.
 
-An R entry is a function stored under a name outside any other function. `f <- function(x) ...` is `f`, whichever assignment operator it uses, and an S3 method is `print.box`. A named element of a list is `handlers$yes`. The `public`, `private`, and `active` functions of an `R6Class`, the `methods` of a `setRefClass`, `setMethod`, `setReplaceMethod`, and S7's `method(generic, class) <- function` belong to the class; a method with several classes in its signature belongs to the first. A nested function stays inside the enclosing function. A function that is only an argument, such as the one in `memoise(function(x) ...)`, `assign("f", function(x) ...)`, or a top-level `lapply`, is not an entry.
+An R entry is a function stored under a name outside any other function. `f <- function(x) ...` is `f`, whichever assignment operator it uses, and an S3 method is `print.box`. `f <- local({ n <- 0; function() n })` and a function chosen by `if` are `f` too. A named element of a list is `handlers$yes`. A nested function stays inside the enclosing function.
 
-The R namespace starts with the `Package` of the nearest `DESCRIPTION`, followed by the file's dotted path without `R/`: `R/search.R` in package `demo` is `demo.search`. Without a package it is the dotted path alone. `renv`, `packrat`, `test-*.R`, and `test_*.R` are skipped.
+These belong to a class. When a signature lists several classes, the first one is used.
+
+| R code | Entries |
+| --- | --- |
+| `R6Class` | the functions in `public`, `private`, and `active` |
+| `setRefClass` | the functions in `methods` and `fields` |
+| `ggproto` | each named function |
+| `setMethod`, `setReplaceMethod` | the method, or `name<-` |
+| `setAs(from, to, ...)` | `as(to)` of the class `from`, and `as(to)<-` for its `replace` function |
+| `setClass(validity = )`, `setValidity` | `validity` |
+| S7 `new_class` | `constructor` and `validator` |
+| S7 `method(generic, class) <- function` | the method |
+
+A function that is only an argument, such as the one in `memoise(function(x) ...)`, `assign("f", function(x) ...)`, or a top-level `lapply`, is not an entry. Neither is the function in `setGeneric` or S7's `new_generic`, which chooses a method rather than being one. Methods added with R6's `$set()` or a reference class's `$methods()` are not entries either.
+
+The R namespace starts with the `Package` of the nearest `DESCRIPTION`, followed by the file's dotted path without `R/`: `R/search.R` in package `demo` is `demo.search`. Without a package it is the dotted path alone. `renv` and `packrat` are skipped, and so are `test-*.R` and `test_*.R`, except in a package's `R/` directory, which holds no tests.
 
 ## Coverage commands
 
@@ -112,7 +127,7 @@ options(covr.full_traversal = TRUE, covr.branch_coverage = TRUE)
 covr::lcov(covr::package_coverage(allow_failures = TRUE), "target/coverage/r/lcov.info")
 ```
 
-`covr.full_traversal` traces functions kept in a list, such as `handlers$yes`. Without it covr leaves them out and they score 0%. `covr.branch_coverage` records which sides of each `if` and `switch` ran. A function with such branches is scored on them, and any other function on its lines. Without it a tested one-line `if (x) 1 else 2` scores 0% until both sides run, because covr counts a line only when all of it ran.
+`covr.full_traversal` traces functions kept in a list, such as `handlers$yes`. Without it covr leaves them out and they score 0%. `covr.branch_coverage` records which sides of each `if` and `switch` ran. In R a line with branches counts each branch, and any other line counts once. Without the option a tested one-line `if (x) 1 else 2` scores 0% until both sides run, because covr counts a line only when all of it ran.
 
 ## Swift coverage on a Mac
 
