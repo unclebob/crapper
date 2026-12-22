@@ -1,3 +1,4 @@
+import io
 import os
 import subprocess
 import sys
@@ -309,6 +310,37 @@ def test_changed_selection_ignores_files_git_did_not_name(tmp_path, monkeypatch,
     assert ':name "kept"' in text
     assert "other" not in text
     assert "No source files" not in capsys.readouterr().out
+
+
+def test_changed_selection_ignores_tests_and_other_files(tmp_path, monkeypatch, capsys):
+    _write(tmp_path, "src/core_test.clj", "(ns demo.core-test)\n\n(defn check [] 1)\n")
+    _write(tmp_path, "notes.txt", "notes\n")
+    monkeypatch.setattr(
+        "crapper.cli.subprocess.run",
+        _git_status(tmp_path, "?? src/core_test.clj\0?? notes.txt\0"),
+    )
+    assert run(["--root", str(tmp_path), "--no-coverage", "--changed"]) == 0
+    assert "No source files" in capsys.readouterr().out
+
+
+def test_the_report_is_flushed_before_the_snapshot_is_named(tmp_path, monkeypatch):
+    _write(tmp_path, "src/core.clj", "(ns demo.core)\n\n(defn choose [] 1)\n")
+    events = []
+
+    class Out(io.StringIO):
+        def flush(self):
+            events.append("flushed")
+
+    class Err(io.StringIO):
+        def write(self, text):
+            events.append(text)
+            return len(text)
+
+    monkeypatch.setattr("sys.stdout", Out())
+    monkeypatch.setattr("sys.stderr", Err())
+    assert run(["--root", str(tmp_path), "--no-coverage"]) == 0
+    assert events[0] == "flushed"
+    assert events[1].startswith("Wrote ")
 
 
 def test_threshold_equal_to_the_score_is_allowed(tmp_path):

@@ -8,6 +8,7 @@ import pytest
 from crapper.analyze import analyze_files
 from crapper.coverage import (
     CoverageBundle,
+    _key_is_proper_suffix,
     coverage_percent,
     go_percent,
     load_bundle,
@@ -25,7 +26,7 @@ from crapper.languages.golang import functions_in_source as go_functions
 from crapper.languages.java import functions_in_source as java_functions
 from crapper.languages.python import functions_in_source as python_functions
 from crapper.languages.rust import functions_in_source as rust_functions
-from crapper.languages.treesitter import child_of_type, end_line, parse
+from crapper.languages.treesitter import child_of_type, end_line, parse, strip_root
 from crapper.languages.typescript import functions_in_source as ts_functions
 from crapper.model import Function
 
@@ -402,3 +403,17 @@ def test_rust_relative_path_and_a_trait_method(tmp_path):
     path = tmp_path / "src" / "lib.rs"
     functions = rust_functions(source, str(path), str(tmp_path))
     assert [(fn.namespace, fn.name) for fn in functions] == [("demo", "draw")]
+
+
+def test_a_proper_suffix_is_shorter_than_the_path_it_ends():
+    path = ["src", "demo", "core.py"]
+    assert _key_is_proper_suffix(path, ["demo", "core.py"])
+    assert not _key_is_proper_suffix(path, ["src", "demo"])
+    assert not _key_is_proper_suffix(path, path)
+
+
+def test_a_source_root_is_removed_only_from_a_path_below_it():
+    assert strip_root("lib/demo/core.py", "lib/") == "demo/core.py"
+    assert strip_root("library/core.py", "lib") == "library/core.py"
+    assert strip_root("./core.py", ".") == "core.py"
+    assert strip_root("core.py", None) == "core.py"

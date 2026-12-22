@@ -479,7 +479,7 @@ def _cover_go(root: Path, files: list[Path]) -> None:
 def _prepare_report(report: Path) -> None:
     if report.parent.exists():
         shutil.rmtree(report.parent)
-    report.parent.mkdir(parents=True, exist_ok=True)
+    report.parent.mkdir(parents=True)
 
 
 def _cover_typescript(root: Path, files: list[Path]) -> None:

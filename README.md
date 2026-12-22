@@ -129,6 +129,8 @@ covr::lcov(covr::package_coverage(allow_failures = TRUE), "target/coverage/r/lco
 
 `covr.full_traversal` traces functions kept in a list, such as `handlers$yes`. Without it covr leaves them out and they score 0%. `covr.branch_coverage` records which sides of each `if` and `switch` ran. In R a line with branches counts each branch, and any other line counts once. Without the option a tested one-line `if (x) 1 else 2` scores 0% until both sides run, because covr counts a line only when all of it ran.
 
+covr loses the counts of a process that the tests start and then kill, such as a parallel worker, and says so in its output. R code inside R Markdown or Quarto documents is not read.
+
 ## Swift coverage on a Mac
 
 iOS coverage is produced by Xcode on a Mac. crapper runs the commands below when `swift` or `xcodebuild` is on the path. To score a report that was produced on another machine, put the JSON under `target/coverage/swift/` and pass `--use-existing-coverage`.
