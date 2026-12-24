@@ -7,7 +7,8 @@ entries. An inline Express route callback (`app.get("/users", handler)` and
 the same methods on a router, including `use` and `route().get`) is its own
 entry, named `GET /users`. Other nested callbacks stay inside the enclosing
 function. A class method's namespace is `module.Class`, which is the
-uml-viewer class key. `.js`, `.mjs`, `.cjs`, and `.jsx` use the JavaScript
+uml-viewer class key. `Class.prototype.name = function` is a method of
+`module.Class` too. `.js`, `.mjs`, `.cjs`, and `.jsx` use the JavaScript
 grammar and these same rules.
 """
 
@@ -314,6 +315,36 @@ def _append_arrows(found, data, node, module, path) -> None:
         )
 
 
+def _prototype_owner(data: bytes, target) -> str | None:
+    """`Box` in `Box.prototype.open`."""
+
+    if target.type != "member_expression":
+        return None
+    prototype = target.child_by_field_name("object")
+    if _property_name(data, prototype) != "prototype":
+        return None
+    return node_text(data, prototype.child_by_field_name("object"))
+
+
+def _append_prototype_method(found, data, node, module, path) -> None:
+    target = node.child_by_field_name("left")
+    value = node.child_by_field_name("right")
+    owner = _prototype_owner(data, target)
+    if owner is None or value.type not in _CALLBACKS or _inside_function(node):
+        return
+    _append(
+        found,
+        node,
+        name=_property_name(data, target),
+        namespace=f"{module}.{owner}",
+        complexity=_complexity(data, value),
+        start_line=start_line(node),
+        end_line=end_line(node),
+        path=path,
+        language="typescript",
+    )
+
+
 def _route_label(method: str, path: str | None) -> str:
     label = method.upper()
     if path:
@@ -377,6 +408,8 @@ def functions_in_source(
             _append_method(found, data, node, module, path)
         elif node.type == "lexical_declaration":
             _append_arrows(found, data, node, module, path)
+        elif node.type == "assignment_expression":
+            _append_prototype_method(found, data, node, module, path)
         elif node.type == "call_expression":
             _collect_routes(routes, data, node)
     _append_routes(found, routes, data, module, path)
