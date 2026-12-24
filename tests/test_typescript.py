@@ -146,3 +146,39 @@ app.get("/users", (req, res) => req.id ?? 0);
         ("choose", 7),
         ("GET /users", 2),
     ]
+
+
+def test_a_prototype_method_is_an_entry_on_its_constructor():
+    source = """
+function Box(size) {
+  this.size = size || 1;
+}
+Box.prototype.open = function(flag) {
+  function nested(n) { return n ? 1 : 0; }
+  return flag ? nested(1) : 0;
+};
+Box.prototype.shut = (flag) => flag && 1;
+demo.Lid.prototype.lift = function() { return 1; };
+Box.prototype.size = 3;
+Box.helper = function(flag) { return flag ? 1 : 0; };
+helper = function(flag) { return flag ? 1 : 0; };
+"""
+    functions = functions_in_source(source, "src/demo/box.js", "/proj")
+    assert [(fn.namespace, fn.name, fn.complexity) for fn in functions] == [
+        ("demo.box", "Box", 2),
+        ("demo.box.Box", "open", 3),
+        ("demo.box.Box", "shut", 2),
+        ("demo.box.demo.Lid", "lift", 1),
+    ]
+    opened = functions[1]
+    assert (opened.start_line, opened.end_line) == (5, 8)
+
+
+def test_a_prototype_method_assigned_inside_a_function_stays_inside_it():
+    source = """
+function install(Box) {
+  Box.prototype.open = function(flag) { return flag ? 1 : 0; };
+}
+"""
+    functions = functions_in_source(source, "src/demo/box.js", "/proj")
+    assert [(fn.name, fn.complexity) for fn in functions] == [("install", 2)]
