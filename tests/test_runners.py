@@ -12,12 +12,15 @@ from crapper.runners import (
     _ensure_python_module,
     _ensure_vitest_coverage,
     _manifest_snapshot,
+    _nearest_xcode,
+    _needs_vitest_provider,
     _prepare_report,
     _python_executable,
     _python_kind,
     _record_python_lcov,
     _restore_manifests,
     _cover_python,
+    _cover_xcode,
     _rust_kind,
     _vitest_version,
     write_command_output,
@@ -691,3 +694,85 @@ def test_python_and_rust_reports_are_created_again(tmp_path, monkeypatch, capsys
 def test_a_successful_custom_coverage_command_is_quiet(tmp_path, capsys):
     assert run_coverage(tmp_path, [], "true") == 0
     assert "exited" not in capsys.readouterr().err
+
+
+def test_nested_empty_directories_are_all_removed(tmp_path):
+    coverage = tmp_path / "target" / "coverage"
+    (coverage / "demo" / "deep").mkdir(parents=True)
+    _clean_clojure(tmp_path)
+    assert not (coverage / "demo").exists()
+
+
+def test_python_root_is_the_nearest_project_or_the_whole_tree(tmp_path):
+    loose = _write(tmp_path, "tools/run.py", "")
+    nested = _write(tmp_path, "service/src/app.py", "")
+    _write(tmp_path, "service/pyproject.toml", "")
+    assert python_roots(tmp_path, [loose]) == [tmp_path.resolve()]
+    assert python_roots(tmp_path, [nested]) == [(tmp_path / "service").resolve()]
+
+
+@pytest.mark.parametrize(
+    ("codes", "warnings"),
+    [
+        ([0], []),
+        ([1, 0], ["retrying without --lcov"]),
+        ([1, 1], ["retrying without --lcov", "Clojure coverage exited 1"]),
+    ],
+)
+def test_clojure_is_retried_once_when_lcov_fails(tmp_path, monkeypatch, capsys, codes, warnings):
+    left = list(codes)
+    monkeypatch.setattr("crapper.runners.run_shell", lambda *_args: left.pop(0))
+    _write(tmp_path, "deps.edn", "{}\n")
+    run_coverage(tmp_path, [_write(tmp_path, "src/core.clj", "(ns core)\n")], None)
+    lines = capsys.readouterr().err.splitlines()
+    assert left == []
+    assert len(lines) == len(warnings)
+    assert all(warning in line for warning, line in zip(warnings, lines))
+
+
+@pytest.mark.parametrize(("code", "warned"), [(0, False), (1, True)])
+def test_typescript_failure_is_reported_and_success_is_quiet(
+    tmp_path, monkeypatch, capsys, code, warned
+):
+    monkeypatch.setattr("crapper.runners.run_shell", lambda *_args: code)
+    _write(tmp_path, "package.json", '{"scripts": {"test": "node --test"}}')
+    run_coverage(tmp_path, [_write(tmp_path, "src/app.ts", "export const n = 1\n")], None)
+    assert ("TypeScript coverage exited 1" in capsys.readouterr().err) is warned
+
+
+def test_only_vitest_needs_the_vitest_provider():
+    assert _needs_vitest_provider(["npx", "vitest", "run"])
+    assert not _needs_vitest_provider(["npx", "c8", "npm", "test"])
+
+
+def test_recorded_python_coverage_is_quiet_when_the_tests_pass(tmp_path, monkeypatch, capsys):
+    data = _write(tmp_path, ".coverage", "x")
+    monkeypatch.setattr("crapper.runners.run_shell", lambda *_args: 0)
+    _record_python_lcov(tmp_path, 0, data, "lcov")
+    assert capsys.readouterr().err == ""
+    _record_python_lcov(tmp_path, 1, data, "lcov")
+    assert "Python tests exited 1" in capsys.readouterr().err
+
+
+def test_xcode_search_from_outside_the_root_ends_at_the_filesystem_root(tmp_path):
+    outside = _write(tmp_path, "elsewhere/App.swift", "")
+    assert _nearest_xcode(outside, tmp_path / "project") is None
+
+
+@pytest.mark.parametrize(("code", "exports"), [(0, 1), (1, 0)])
+def test_xcode_coverage_is_exported_only_after_a_passing_run(
+    tmp_path, monkeypatch, capsys, code, exports
+):
+    exported = []
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("crapper.runners.run_shell", lambda *_args: code)
+    monkeypatch.setattr(
+        "crapper.runners.write_command_output", lambda *args: exported.append(args) or 0
+    )
+    project = tmp_path / "App.xcodeproj"
+    _write(project, "xcshareddata/xcschemes/App.xcscheme", "<Scheme/>\n")
+    _cover_xcode(tmp_path, project)
+    assert len(exported) == exports
+    warned = capsys.readouterr().err
+    assert ("Xcode coverage exited 1" in warned) is (code == 1)
+    assert "xccov exited" not in warned

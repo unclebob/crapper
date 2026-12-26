@@ -21,6 +21,8 @@ EXTENSIONS = {
     ".rs": "rust",
     ".py": "python",
     ".swift": "swift",
+    ".R": "r",
+    ".r": "r",
 }
 
 SKIP_DIRS = {
@@ -44,6 +46,8 @@ SKIP_DIRS = {
     ".build",
     ".swiftpm",
     "DerivedData",
+    "renv",
+    "packrat",
 }
 
 TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__"}
@@ -68,6 +72,7 @@ JS_TEST_SUFFIXES = (
     ".test.cjs",
     ".spec.cjs",
 )
+R_TEST_PREFIXES = ("test-", "test_")
 
 
 def language_of(path: str | Path) -> str | None:
@@ -88,20 +93,24 @@ def _swift_test(file_path: Path) -> bool:
     return any(part.endswith("Tests") for part in file_path.parts)
 
 
+def _r_test(file_path: Path) -> bool:
+    """testthat runs `test-name.R` and `test_name.R`. A package's `R/` holds no tests."""
+
+    if language_of(file_path) != "r" or file_path.parent.name == "R":
+        return False
+    return file_path.name.startswith(R_TEST_PREFIXES)
+
+
 def is_test_file(path: str | Path) -> bool:
     file_path = Path(path)
     name = file_path.name
-    if name.endswith(GO_TEST_SUFFIX):
-        return True
-    if name.endswith(CLOJURE_TEST_SUFFIXES):
-        return True
-    if name.endswith(JS_TEST_SUFFIXES):
+    if name.endswith((GO_TEST_SUFFIX, *CLOJURE_TEST_SUFFIXES, *JS_TEST_SUFFIXES)):
         return True
     if name == "conftest.py":
         return True
     if name.endswith("_test.py") or (name.startswith("test_") and name.endswith(".py")):
         return True
-    if _swift_test(file_path):
+    if _swift_test(file_path) or _r_test(file_path):
         return True
     return any(part in TEST_DIRS for part in file_path.parts)
 
