@@ -223,14 +223,18 @@ def _s4_coercion(call, value) -> tuple[str, str | None] | None:
     """`setAs(from, to, def, replace)` is `as(to)`, and `as(to)<-`, of the class `from`."""
 
     found = _matched(call, ("from", "to", "def", "replace"))
-    name = f"as({_first_class(found.get('to'))})"
-    if found.get("replace") == value:
-        name += "<-"
-    return name, _first_class(found.get("from"))
+    target = _first_class(found.get("to"))
+    if target is None or value not in (found.get("def"), found.get("replace")):
+        return None
+    replaces = found.get("replace") == value
+    return f"as({target})<-" if replaces else f"as({target})", _first_class(found.get("from"))
 
 
 def _s4_validity(call, value) -> tuple[str, str | None] | None:
-    return "validity", _first_class(_matched(call, ("Class", "method")).get("Class"))
+    found = _matched(call, ("Class", "method"))
+    if found.get("method") != value:
+        return None
+    return "validity", _first_class(found.get("Class"))
 
 
 _DEFINITIONS = {
@@ -309,6 +313,13 @@ def _passes_on(parent, node) -> bool:
     return False
 
 
+def _is_local_value(argument, node) -> bool:
+    """Whether `node` is the expression a `local(expr, envir)` evaluates."""
+
+    call = _call_of(argument)
+    return _call_name(call) == "local" and _matched(call, ("expr",)).get("expr") == node
+
+
 def _whole_value(node):
     """The outermost expression whose value is `node`.
 
@@ -318,7 +329,7 @@ def _whole_value(node):
 
     while node.parent is not None:
         parent = node.parent
-        if parent.type == "argument" and _call_name(_call_of(parent)) == "local":
+        if parent.type == "argument" and _is_local_value(parent, node):
             node = _call_of(parent)
         elif _passes_on(parent, node):
             node = parent

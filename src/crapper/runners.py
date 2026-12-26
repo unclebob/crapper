@@ -918,6 +918,9 @@ def _cover_r_package(root: Path, package: Path) -> None:
     report = _coverage_report(root, package, "r")
     report.parent.mkdir(parents=True, exist_ok=True)
     report.unlink(missing_ok=True)
+    if shutil.which("Rscript") is None:
+        _warn(f"Rscript is not on the path. R coverage will score 0% in {package}.")
+        return
     if run_shell(["Rscript", "-e", _COVR_CHECK], package) != 0:
         _warn(
             f"R cannot load covr 4.1.0 or later in {package}. Install it with "
@@ -933,9 +936,6 @@ def _cover_r(root: Path, files: list[Path]) -> None:
     packages = r_packages(root, files)
     if not packages:
         _warn("No R package DESCRIPTION; skipping R coverage.")
-        return
-    if shutil.which("Rscript") is None:
-        _warn("Rscript is not on the path. R coverage will score 0%.")
         return
     for package in packages:
         _cover_r_package(root, package)

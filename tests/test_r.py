@@ -240,6 +240,26 @@ pick <- if (ready) function() 1 else {
     ]
 
 
+def test_a_function_in_another_argument_is_not_the_definition():
+    source = """
+setAs("Box", "Lid", def = coerce, where = function() 1)
+setAs("Box", def = function(from) from)
+setAs(function() 1, "Lid", coerce)
+setValidity("Lid", method = check, where = function() 1)
+setValidity(function() 1)
+kept <- local(1, envir = function() 1)
+"""
+    assert _found(source) == []
+
+
+def test_local_takes_its_expression_by_name_or_by_position():
+    source = """
+named <- local(envir = scope, expr = function() 1)
+placed <- local(envir = scope, function() 1)
+"""
+    assert _found(source) == [("box", "named", 1), ("box", "placed", 1)]
+
+
 def test_unfinished_code_does_not_stop_the_reader():
     assert _found("if(i=h(p,function(),i=function()f(w") == []
 
@@ -368,10 +388,11 @@ def test_r_coverage_that_cannot_run_is_reported(
     assert remaining == []
 
 
-def test_a_failed_r_run_forgets_the_previous_report(tmp_path, monkeypatch):
+@pytest.mark.parametrize("which", [None, "Rscript"])
+def test_an_r_run_without_a_result_forgets_the_previous_report(tmp_path, monkeypatch, which):
     files = _covered_project(tmp_path)
     old = _write(tmp_path, "target/coverage/r/lcov.info", _LCOV.format(path="R/box.R"))
-    monkeypatch.setattr("crapper.runners.shutil.which", lambda _name: "Rscript")
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda _name: which)
     monkeypatch.setattr("crapper.runners.run_shell", lambda *_args: 1)
     run_coverage(tmp_path, files, None)
     assert not old.exists()
