@@ -174,6 +174,12 @@ def _coverage_conflict(options: Options) -> Options | None:
             message=f"--no-coverage cannot be combined with --coverage-command\n\n{HELP}",
             exit_code=1,
         )
+    if options.no_coverage and options.threshold is not None:
+        return Options(
+            action="help",
+            message=f"--no-coverage cannot be combined with --threshold\n\n{HELP}",
+            exit_code=1,
+        )
     return None
 
 

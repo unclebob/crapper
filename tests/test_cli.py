@@ -159,6 +159,12 @@ def test_threshold_exits_when_the_worst_score_is_too_high(tmp_path):
     assert code == 2
 
 
+def test_threshold_without_coverage_is_rejected(tmp_path, capsys):
+    _write(tmp_path, "src/demo/core.clj", "(ns demo.core)\n\n(defn choose [x]\n  (if x 1 0))\n")
+    assert run(["--root", str(tmp_path), "--no-coverage", "--threshold", "1"]) == 1
+    assert "--no-coverage cannot be combined with --threshold" in capsys.readouterr().err
+
+
 def test_help_and_unknown_option(capsys):
     assert run(["--help"]) == 0
     help_text = capsys.readouterr().out
@@ -322,8 +328,8 @@ def test_threshold_equal_to_the_score_is_allowed(tmp_path):
 
 
 def test_threshold_with_no_scores_does_not_call_max_on_an_empty_list(tmp_path):
-    _write(tmp_path, "src/demo/core.clj", "(ns demo.core)\n\n(defn choose [] 1)\n")
-    assert run(["--root", str(tmp_path), "--no-coverage", "--threshold", "1"]) == 0
+    _write(tmp_path, "src/demo/core.clj", "(ns demo.core)\n")
+    assert run(["--root", str(tmp_path), "--use-existing-coverage", "--threshold", "1"]) == 0
 
 
 def test_a_failed_coverage_command_ignores_a_stale_report(tmp_path, monkeypatch):
